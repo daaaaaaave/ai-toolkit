@@ -1,0 +1,647 @@
+// M5 MetalPerformancePrimitives (mpp::tensor_ops) 4:1 GQA FlashAttention
+// Forward + LSE and Deterministic Atomic-Free Backward for Krea 2 Training.
+//
+// Layout: All Q, O, dO, dQ are BF16 [B, L_pad, HQ, 128] (HQ = 48).
+//         All K, V, dK, dV are BF16 [B, L_pad, HK, 128] (HK = 12, HQ == 4 * HK).
+//         LSE and Delta are FP32 [B, HQ, L_pad].
+//         valid_mask is uchar [B, L_pad] (1 = valid token, 0 = padded/masked).
+//         L_pad is guaranteed by the caller to be a multiple of 16 (BQ = BK = 16).
+//
+// Compile-time specialization:
+//   #define HAS_MASK 0  -> unmasked fast path (zero mask reads/branches)
+//   #define HAS_MASK 1  -> masked path using simd_ballot 16-bit masks
+
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+constant constexpr int D = 128;
+constant constexpr int BQ = 16;
+constant constexpr int BK = 16;
+constant constexpr int SG = 4; // 128 threads/threadgroup
+constant constexpr float INV_SQRT_D = 0.08838834764831845f;        // 1 / sqrt(128)
+constant constexpr float LOG2_E = 1.4426950408889634f;             // log2(e)
+constant constexpr float LOG2_SCALE = LOG2_E * INV_SQRT_D;         // log2(e) / sqrt(128)
+
+#ifndef HAS_MASK
+#define HAS_MASK 1
+#endif
+
+// -----------------------------------------------------------------------------
+// 1. Forward + base-2 LSE: O = softmax(Q K^T / sqrt(128)) V
+//    Grid: (128 * (L_pad / 16), HK, B), Threadgroup: (128, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void flash_gqa_fwd_lse(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const uchar* valid_mask [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    device float* lse [[buffer(5)]],
+    constant int& length [[buffer(6)]],
+    constant int& hk_count [[buffer(7)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_simdgroup]]
+) {
+    const int hq_count = hk_count * 4;
+    const int q_stride = hq_count * D;
+    const int kv_stride = hk_count * D;
+
+    const int i0 = int(gid.x) * BQ;
+    const int hk = int(gid.y);
+    const int hq = hk * 4 + int(sg);
+    const int b = int(gid.z);
+    if (i0 >= length) return;
+
+    const size_t batch_base = size_t(b) * size_t(length);
+    const size_t q_offset = (batch_base + size_t(i0)) * size_t(q_stride) + size_t(hq * D);
+    const size_t kv_base = batch_base * size_t(kv_stride) + size_t(hk * D);
+    const size_t lse_base = (size_t(b * hq_count + hq) * size_t(length)) + size_t(i0);
+
+#if HAS_MASK
+    const bool my_q_ok = (tid < uint(BQ)) && (valid_mask[batch_base + size_t(i0) + tid] != 0);
+    const uint q_bits = uint(simd_vote::vote_t(simd_ballot(my_q_ok)));
+    if (q_bits == 0u) {
+        for (int idx = int(tid); idx < BQ * D; idx += 32) {
+            int r = idx / D;
+            int d = idx % D;
+            out[q_offset + size_t(r) * size_t(q_stride) + size_t(d)] = bfloat(0.0f);
+        }
+        if (tid < uint(BQ)) {
+            lse[lse_base + tid] = -INFINITY;
+        }
+        return;
+    }
+#endif
+
+    auto Q = tensor(const_cast<device bfloat*>(q + q_offset),
+                    dextents<int, 2>{D, BQ}, array<int, 2>{1, q_stride});
+    auto K = tensor(const_cast<device bfloat*>(k + kv_base),
+                    dextents<int, 2>{D, length}, array<int, 2>{1, kv_stride});
+    auto V = tensor(const_cast<device bfloat*>(v + kv_base),
+                    dextents<int, 2>{D, length}, array<int, 2>{1, kv_stride});
+    auto O = tensor(out + q_offset,
+                    dextents<int, 2>{D, BQ}, array<int, 2>{1, q_stride});
+
+    constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, D, false, true, false);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+
+    auto scores = qk_op.template get_destination_cooperative_tensor<decltype(Q), decltype(K), float>();
+    auto probs = qk_op.template get_destination_cooperative_tensor<decltype(Q), decltype(K), bfloat>();
+    auto acc = pv_op.template get_destination_cooperative_tensor<decltype(Q), decltype(V), float>();
+
+    auto peak = qk_op.template get_row_reduction_destination_cooperative_tensor<decltype(Q), decltype(K), float>();
+    auto mass = qk_op.template get_row_reduction_destination_cooperative_tensor<decltype(Q), decltype(K), float>();
+    auto tile = qk_op.template get_row_reduction_destination_cooperative_tensor<decltype(Q), decltype(K), float>();
+    auto correction = qk_op.template get_row_reduction_destination_cooperative_tensor<decltype(Q), decltype(K), float>();
+
+    threadgroup float row_mem[SG][BQ];
+    auto R = tensor(row_mem[sg], dextents<int, 1>{BQ}, array<int, 1>{1});
+    const bool direct_score_rows = is_iterator_compatible(scores, peak);
+    const bool direct_output_rows = is_iterator_compatible(acc, correction);
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < peak.get_capacity(); ++i) {
+        peak[i] = -INFINITY;
+        mass[i] = 0.0f;
+    }
+
+    auto q_reg = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto qt_init = Q.slice<D, BQ>(0, 0);
+    q_reg.load(qt_init);
+
+    #pragma clang loop unroll(disable)
+    for (int j0 = 0; j0 < length; j0 += BK) {
+#if HAS_MASK
+        const bool my_k_ok = (tid < uint(BK)) && (valid_mask[batch_base + size_t(j0) + tid] != 0);
+        const uint k_bits = uint(simd_vote::vote_t(simd_ballot(my_k_ok)));
+        if (k_bits == 0u) continue;
+#endif
+        auto kt = K.slice<D, BK>(0, j0);
+        auto vt = V.slice<D, BK>(0, j0);
+        qk_op.run(q_reg, kt, scores);
+
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < scores.get_capacity(); ++i) {
+#if HAS_MASK
+            auto coord = scores.get_multidimensional_index(i); // [0]=k_col, [1]=q_row
+            bool v_ok = (((q_bits >> uint(coord[1])) & (k_bits >> uint(coord[0]))) & 1u) != 0u;
+            scores[i] = v_ok ? (scores[i] * LOG2_SCALE) : -INFINITY;
+#else
+            scores[i] *= LOG2_SCALE;
+#endif
+        }
+
+        reduce_rows(scores, tile, reduction_operation::max, -INFINITY);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < peak.get_capacity(); ++i) {
+            const float next = max(peak[i], tile[i]);
+            correction[i] = (next == -INFINITY) ? 0.0f : exp2(peak[i] - next);
+            peak[i] = next;
+        }
+
+        if (!direct_score_rows) {
+            peak.store(R);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < scores.get_capacity(); ++i) {
+            float m = direct_score_rows ? *peak.map_iterator(scores.get_iterator(i))
+                                        : row_mem[sg][scores.get_multidimensional_index(i)[1]];
+            float p = (m == -INFINITY) ? 0.0f : exp2(scores[i] - m);
+            scores[i] = p;
+            probs[i] = bfloat(p);
+        }
+
+        reduce_rows(scores, tile, reduction_operation::sum, 0.0f);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < mass.get_capacity(); ++i) {
+            mass[i] = fma(mass[i], correction[i], tile[i]);
+        }
+
+        if (!direct_output_rows) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            correction.store(R);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < acc.get_capacity(); ++i) {
+            float r = direct_output_rows ? *correction.map_iterator(acc.get_iterator(i))
+                                         : row_mem[sg][acc.get_multidimensional_index(i)[1]];
+            acc[i] *= r;
+        }
+        if (!direct_score_rows || !direct_output_rows) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        auto p_in = pv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(probs);
+        pv_op.run(p_in, vt, acc);
+    }
+
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float peak_mem[SG][BQ];
+    auto P_row = tensor(peak_mem[sg], dextents<int, 1>{BQ}, array<int, 1>{1});
+    peak.store(P_row);
+    mass.store(R);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < uint(BQ)) {
+        float m = peak_mem[sg][tid];
+        float z = row_mem[sg][tid];
+#if HAS_MASK
+        bool q_ok = ((q_bits >> tid) & 1u) != 0u;
+        lse[lse_base + tid] = (q_ok && z > 0.0f && m > -INFINITY) ? (m + log2(z)) : -INFINITY;
+#else
+        lse[lse_base + tid] = (z > 0.0f && m > -INFINITY) ? (m + log2(z)) : -INFINITY;
+#endif
+    }
+
+    auto result = pv_op.template get_destination_cooperative_tensor<decltype(Q), decltype(V), bfloat>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc.get_capacity(); ++i) {
+        int q_r = int(acc.get_multidimensional_index(i)[1]);
+        float z = row_mem[sg][q_r];
+        result[i] = (z > 0.0f) ? bfloat(acc[i] / z) : bfloat(0.0f);
+    }
+    result.store(O);
+}
+
+// -----------------------------------------------------------------------------
+// 2. Backward Prepass: Delta[b, hq, i] = sum_{d=0..127} float(dO) * float(O)
+//    Grid: (32 * L_pad, HQ, B), Threadgroup: (32, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void flash_gqa_bwd_delta(
+    device const bfloat* do_buf [[buffer(0)]],
+    device const bfloat* out_buf [[buffer(1)]],
+    device const uchar* valid_mask [[buffer(2)]],
+    device float* delta [[buffer(3)]],
+    constant int& length [[buffer(4)]],
+    constant int& hq_count [[buffer(5)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_simdgroup]]
+) {
+    const int row = int(gid.x);
+    const int hq = int(gid.y);
+    const int b = int(gid.z);
+    if (row >= length) return;
+
+    const size_t batch_base = size_t(b) * size_t(length);
+#if HAS_MASK
+    if (valid_mask[batch_base + size_t(row)] == 0) {
+        if (tid == 0) {
+            delta[size_t(b * hq_count + hq) * size_t(length) + size_t(row)] = 0.0f;
+        }
+        return;
+    }
+#endif
+
+    const size_t base = ((batch_base + size_t(row)) * size_t(hq_count) + size_t(hq)) * size_t(D);
+    float sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (int d = int(tid); d < D; d += 32) {
+        sum = fma(float(do_buf[base + d]), float(out_buf[base + d]), sum);
+    }
+    sum = simd_sum(sum);
+    if (tid == 0) {
+        delta[size_t(b * hq_count + hq) * size_t(length) + size_t(row)] = sum;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Backward Pass A (KV-stationary, L1-shared Q/dO across 4 adjacent KV tiles):
+//    Each SIMD group sg owns j0 = (gid.x * 4 + sg) * 16 for KV head hk and loops
+//    over sub = 0..3 (the 4 sibling Q heads hq = 4*hk + sub) in registers!
+//    - 4-way L1 cache sharing on Q[hq] and dO[hq] across the 4 SIMD groups
+//    - ZERO threadgroup reduction scratch (only 132 bytes shared q_stats!)
+//    - ZERO atomics, deterministic sum across the 4 sibling query heads
+//    Grid: (128 * ceil(L_pad / 64), HK, B), Threadgroup: (128, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void flash_gqa_bwd_dkv(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* do_buf [[buffer(3)]],
+    device const float* lse [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    device const uchar* valid_mask [[buffer(6)]],
+    device bfloat* dk_out [[buffer(7)]],
+    device bfloat* dv_out [[buffer(8)]],
+    constant int& length [[buffer(9)]],
+    constant int& hk_count [[buffer(10)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_simdgroup]]
+) {
+    const int hq_count = hk_count * 4;
+    const int q_stride = hq_count * D;
+    const int kv_stride = hk_count * D;
+
+    const int j0 = (int(gid.x) * SG + int(sg)) * BK;
+    const int hk = int(gid.y);
+    const int b = int(gid.z);
+    const bool in_bounds = (j0 < length);
+
+    const size_t batch_base = size_t(b) * size_t(length);
+    const int safe_j0 = in_bounds ? j0 : 0;
+    const size_t kv_offset = (batch_base + size_t(safe_j0)) * size_t(kv_stride) + size_t(hk * D);
+
+#if HAS_MASK
+    const bool my_k_ok = in_bounds && (tid < uint(BK)) && (valid_mask[batch_base + size_t(safe_j0) + tid] != 0);
+    const uint k_bits = uint(simd_vote::vote_t(simd_ballot(my_k_ok)));
+    const bool active_kv = in_bounds && (k_bits != 0u);
+    if (in_bounds && !active_kv) {
+        for (int idx = int(tid); idx < BK * D; idx += 32) {
+            int r = idx / D;
+            int d = idx % D;
+            dk_out[kv_offset + size_t(r) * size_t(kv_stride) + size_t(d)] = bfloat(0.0f);
+            dv_out[kv_offset + size_t(r) * size_t(kv_stride) + size_t(d)] = bfloat(0.0f);
+        }
+    }
+    const uint any_sg_active = simd_sum(active_kv ? 1u : 0u); // uniform per sg; check across threadgroup below
+    threadgroup uint tg_active[SG];
+    if (tid == 0) tg_active[sg] = any_sg_active;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg_active[0] | tg_active[1] | tg_active[2] | tg_active[3]) == 0u) return;
+#else
+    const bool active_kv = in_bounds;
+#endif
+
+    auto K_tile = tensor(const_cast<device bfloat*>(k + kv_offset),
+                         dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+    auto V_tile = tensor(const_cast<device bfloat*>(v + kv_offset),
+                         dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+
+    constexpr auto kq_desc = matmul2d_descriptor(BK, BQ, D, false, true, false);
+    constexpr auto dkv_desc = matmul2d_descriptor(
+        BK, D, BQ, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<kq_desc, execution_simdgroup> kq_op;
+    matmul2d<dkv_desc, execution_simdgroup> dkv_op;
+
+    using QTensorT = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    auto scores_t = kq_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, float>();
+    auto dp_t = kq_op.template get_destination_cooperative_tensor<decltype(V_tile), QTensorT, float>();
+    auto probs_t = kq_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, bfloat>();
+    auto ds_t = kq_op.template get_destination_cooperative_tensor<decltype(V_tile), QTensorT, bfloat>();
+    auto acc_dv = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, float>();
+    auto acc_dk = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc_dv.get_capacity(); ++i) {
+        acc_dv[i] = 0.0f;
+        acc_dk[i] = 0.0f;
+    }
+
+    auto kt = K_tile.slice<D, BK>(0, 0);
+    auto vt = V_tile.slice<D, BK>(0, 0);
+
+    // 132 bytes shared across all 4 SIMD groups (same hq & i0 at every step)
+    threadgroup float q_stats[2][BQ];
+#if HAS_MASK
+    threadgroup uint q_bits_tg;
+#endif
+
+    for (int sub = 0; sub < 4; ++sub) {
+        const int hq = hk * 4 + sub;
+        const size_t q_base = batch_base * size_t(q_stride) + size_t(hq * D);
+        const size_t stat_base = size_t(b * hq_count + hq) * size_t(length);
+        auto Q_all = tensor(const_cast<device bfloat*>(q + q_base),
+                            dextents<int, 2>{D, length}, array<int, 2>{1, q_stride});
+        auto dO_all = tensor(const_cast<device bfloat*>(do_buf + q_base),
+                             dextents<int, 2>{D, length}, array<int, 2>{1, q_stride});
+
+        #pragma clang loop unroll(disable)
+        for (int i0 = 0; i0 < length; i0 += BQ) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+#if HAS_MASK
+                const bool my_q_ok = (tid < uint(BQ)) && (valid_mask[batch_base + size_t(i0) + tid] != 0);
+                const uint qb = uint(simd_vote::vote_t(simd_ballot(my_q_ok)));
+                if (tid == 0) q_bits_tg = qb;
+#endif
+                if (tid < uint(BQ)) {
+                    q_stats[0][tid] = lse[stat_base + size_t(i0) + tid];
+                    q_stats[1][tid] = delta[stat_base + size_t(i0) + tid];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if HAS_MASK
+            const uint q_bits = q_bits_tg;
+            if (q_bits == 0u) continue;
+#endif
+            if (active_kv) {
+                auto qt = Q_all.slice<D, BQ>(0, i0);
+                auto dot = dO_all.slice<D, BQ>(0, i0);
+                kq_op.run(kt, qt, scores_t);
+                kq_op.run(vt, dot, dp_t);
+
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < scores_t.get_capacity(); ++c) {
+                    auto coord = scores_t.get_multidimensional_index(c); // [0]=q_col, [1]=k_row
+                    int q_c = int(coord[0]);
+#if HAS_MASK
+                    int k_r = int(coord[1]);
+                    bool v_ok = (((q_bits >> uint(q_c)) & (k_bits >> uint(k_r))) & 1u) != 0u;
+                    float lse_q = q_stats[0][q_c];
+                    float p = (v_ok && lse_q > -INFINITY) ? exp2(scores_t[c] * LOG2_SCALE - lse_q) : 0.0f;
+#else
+                    float lse_q = q_stats[0][q_c];
+                    float p = (lse_q > -INFINITY) ? exp2(scores_t[c] * LOG2_SCALE - lse_q) : 0.0f;
+#endif
+                    probs_t[c] = bfloat(p);
+                    ds_t[c] = bfloat(p * (dp_t[c] - q_stats[1][q_c]) * INV_SQRT_D);
+                }
+
+                auto p_in = dkv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(probs_t);
+                dkv_op.run(p_in, dot, acc_dv);
+                auto ds_in = dkv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(ds_t);
+                dkv_op.run(ds_in, qt, acc_dk);
+            }
+        }
+    }
+
+    if (active_kv) {
+        auto dv_bf = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, bfloat>();
+        auto dk_bf = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, bfloat>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < acc_dv.get_capacity(); ++i) {
+#if HAS_MASK
+            int k_r = int(acc_dv.get_multidimensional_index(i)[1]);
+            bool k_ok = ((k_bits >> uint(k_r)) & 1u) != 0u;
+            dv_bf[i] = k_ok ? bfloat(acc_dv[i]) : bfloat(0.0f);
+            dk_bf[i] = k_ok ? bfloat(acc_dk[i]) : bfloat(0.0f);
+#else
+            dv_bf[i] = bfloat(acc_dv[i]);
+            dk_bf[i] = bfloat(acc_dk[i]);
+#endif
+        }
+        auto dV_dst = tensor(dv_out + kv_offset, dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+        auto dK_dst = tensor(dk_out + kv_offset, dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+        dv_bf.store(dV_dst);
+        dk_bf.store(dK_dst);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Backward Pass B (Q-stationary, Q cached in registers, dO streamed from L1):
+//    Grid: (128 * (L_pad / 16), HK, B), Threadgroup: (128, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void flash_gqa_bwd_dq(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* do_buf [[buffer(3)]],
+    device const float* lse [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    device const uchar* valid_mask [[buffer(6)]],
+    device bfloat* dq_out [[buffer(7)]],
+    constant int& length [[buffer(8)]],
+    constant int& hk_count [[buffer(9)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_simdgroup]]
+) {
+    const int hq_count = hk_count * 4;
+    const int q_stride = hq_count * D;
+    const int kv_stride = hk_count * D;
+
+    const int i0 = int(gid.x) * BQ;
+    const int hk = int(gid.y);
+    const int hq = hk * 4 + int(sg);
+    const int b = int(gid.z);
+    if (i0 >= length) return;
+
+    const size_t batch_base = size_t(b) * size_t(length);
+    const size_t q_offset = (batch_base + size_t(i0)) * size_t(q_stride) + size_t(hq * D);
+    const size_t kv_base = batch_base * size_t(kv_stride) + size_t(hk * D);
+    const size_t stat_base = size_t(b * hq_count + hq) * size_t(length) + size_t(i0);
+
+#if HAS_MASK
+    const bool my_q_ok = (tid < uint(BQ)) && (valid_mask[batch_base + size_t(i0) + tid] != 0);
+    const uint q_bits = uint(simd_vote::vote_t(simd_ballot(my_q_ok)));
+    if (q_bits == 0u) {
+        for (int idx = int(tid); idx < BQ * D; idx += 32) {
+            int r = idx / D;
+            int d = idx % D;
+            dq_out[q_offset + size_t(r) * size_t(q_stride) + size_t(d)] = bfloat(0.0f);
+        }
+        return;
+    }
+#endif
+
+    threadgroup float q_stats[SG][2][BQ];
+    if (tid < uint(BQ)) {
+        q_stats[sg][0][tid] = lse[stat_base + tid];
+        q_stats[sg][1][tid] = delta[stat_base + tid];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto Q_tile = tensor(const_cast<device bfloat*>(q + q_offset),
+                         dextents<int, 2>{D, BQ}, array<int, 2>{1, q_stride});
+    auto dO_tile = tensor(const_cast<device bfloat*>(do_buf + q_offset),
+                          dextents<int, 2>{D, BQ}, array<int, 2>{1, q_stride});
+    auto K_all = tensor(const_cast<device bfloat*>(k + kv_base),
+                        dextents<int, 2>{D, length}, array<int, 2>{1, kv_stride});
+    auto V_all = tensor(const_cast<device bfloat*>(v + kv_base),
+                        dextents<int, 2>{D, length}, array<int, 2>{1, kv_stride});
+
+    constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, D, false, true, false);
+    constexpr auto dq_desc = matmul2d_descriptor(
+        BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    matmul2d<dq_desc, execution_simdgroup> dq_op;
+
+    auto scores = qk_op.template get_destination_cooperative_tensor<decltype(Q_tile), decltype(K_all), float>();
+    auto dp = qk_op.template get_destination_cooperative_tensor<decltype(dO_tile), decltype(V_all), float>();
+    auto ds_bf = qk_op.template get_destination_cooperative_tensor<decltype(Q_tile), decltype(K_all), bfloat>();
+    auto acc_dq = dq_op.template get_destination_cooperative_tensor<decltype(Q_tile), decltype(K_all), float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc_dq.get_capacity(); ++i) acc_dq[i] = 0.0f;
+
+    auto qt = Q_tile.slice<D, BQ>(0, 0);
+    auto dot = dO_tile.slice<D, BQ>(0, 0);
+    auto q_reg = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    q_reg.load(qt);
+
+    #pragma clang loop unroll(disable)
+    for (int j0 = 0; j0 < length; j0 += BK) {
+#if HAS_MASK
+        const bool my_k_ok = (tid < uint(BK)) && (valid_mask[batch_base + size_t(j0) + tid] != 0);
+        const uint k_bits = uint(simd_vote::vote_t(simd_ballot(my_k_ok)));
+        if (k_bits == 0u) continue;
+#endif
+        auto kt = K_all.slice<D, BK>(0, j0);
+        auto vt = V_all.slice<D, BK>(0, j0);
+        qk_op.run(q_reg, kt, scores);
+        qk_op.run(dot, vt, dp);
+
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < scores.get_capacity(); ++c) {
+            auto coord = scores.get_multidimensional_index(c); // [0]=k_col, [1]=q_row
+            int q_r = int(coord[1]);
+            float lse_q = q_stats[sg][0][q_r];
+#if HAS_MASK
+            int k_c = int(coord[0]);
+            bool v_ok = (((q_bits >> uint(q_r)) & (k_bits >> uint(k_c))) & 1u) != 0u;
+            float p = (v_ok && lse_q > -INFINITY) ? exp2(scores[c] * LOG2_SCALE - lse_q) : 0.0f;
+#else
+            float p = (lse_q > -INFINITY) ? exp2(scores[c] * LOG2_SCALE - lse_q) : 0.0f;
+#endif
+            ds_bf[c] = bfloat(p * (dp[c] - q_stats[sg][1][q_r]) * INV_SQRT_D);
+        }
+
+        auto ds_in = dq_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(ds_bf);
+        dq_op.run(ds_in, kt, acc_dq);
+    }
+
+    auto dq_bf = dq_op.template get_destination_cooperative_tensor<decltype(Q_tile), decltype(K_all), bfloat>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc_dq.get_capacity(); ++i) {
+#if HAS_MASK
+        int q_r = int(acc_dq.get_multidimensional_index(i)[1]);
+        bool q_ok = ((q_bits >> uint(q_r)) & 1u) != 0u;
+        dq_bf[i] = q_ok ? bfloat(acc_dq[i]) : bfloat(0.0f);
+#else
+        dq_bf[i] = bfloat(acc_dq[i]);
+#endif
+    }
+    auto dQ_dst = tensor(dq_out + q_offset, dextents<int, 2>{D, BQ}, array<int, 2>{1, q_stride});
+    dq_bf.store(dQ_dst);
+}
+
+// -----------------------------------------------------------------------------
+// 5. Fused Orthogonal RoPE Forward & Inverse-Transpose Backward on BLHD Q & K
+//    Saves ONLY freqs (2.1 MiB shared across all 28 blocks; zero Q/K copies saved).
+// -----------------------------------------------------------------------------
+kernel void rope_qk_blhd(
+    device const bfloat* q_in [[buffer(0)]],
+    device const bfloat* k_in [[buffer(1)]],
+    device const float4* freqs [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_out [[buffer(4)]],
+    constant int& total_tokens [[buffer(5)]],
+    constant int& hq [[buffer(6)]],
+    constant int& hk [[buffer(7)]],
+    constant int& inv [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const int pair = int(gid.x);
+    if (pair >= 64) return;
+    const int total_heads = hq + hk;
+    const int tok = int(gid.y) / total_heads;
+    const int h = int(gid.y) % total_heads;
+    if (tok >= total_tokens) return;
+
+    const float4 f = freqs[tok * 64 + pair];
+    if (h < hq) {
+        const size_t idx = (size_t(tok) * size_t(hq) + size_t(h)) * 128 + size_t(pair * 2);
+        const float x0 = float(q_in[idx]);
+        const float x1 = float(q_in[idx + 1]);
+        if (inv == 0) {
+            q_out[idx]     = bfloat((f.x * x0) + (f.y * x1));
+            q_out[idx + 1] = bfloat((f.z * x0) + (f.w * x1));
+        } else {
+            q_out[idx]     = bfloat((f.x * x0) + (f.z * x1));
+            q_out[idx + 1] = bfloat((f.y * x0) + (f.w * x1));
+        }
+    } else {
+        const int kh = h - hq;
+        const size_t idx = (size_t(tok) * size_t(hk) + size_t(kh)) * 128 + size_t(pair * 2);
+        const float x0 = float(k_in[idx]);
+        const float x1 = float(k_in[idx + 1]);
+        if (inv == 0) {
+            k_out[idx]     = bfloat((f.x * x0) + (f.y * x1));
+            k_out[idx + 1] = bfloat((f.z * x0) + (f.w * x1));
+        } else {
+            k_out[idx]     = bfloat((f.x * x0) + (f.z * x1));
+            k_out[idx + 1] = bfloat((f.y * x0) + (f.w * x1));
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 6. Fused SwiGLU Forward & Backward (eliminates 130 MiB/block silu(gate) save)
+// -----------------------------------------------------------------------------
+kernel void swiglu_fwd_bf16(
+    device const bfloat* gate [[buffer(0)]],
+    device const bfloat* up [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& n [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    float g = float(gate[idx]);
+    float silu_bf = float(bfloat(g / (1.0f + exp(-g))));
+    out[idx] = bfloat(silu_bf * float(up[idx]));
+}
+
+kernel void swiglu_bwd_bf16(
+    device const bfloat* dout [[buffer(0)]],
+    device const bfloat* gate [[buffer(1)]],
+    device const bfloat* up [[buffer(2)]],
+    device bfloat* dgate [[buffer(3)]],
+    device bfloat* dup [[buffer(4)]],
+    constant uint& n [[buffer(5)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    float dy = float(dout[idx]);
+    float g = float(gate[idx]);
+    float u = float(up[idx]);
+    float sig = 1.0f / (1.0f + exp(-g));
+    float silu_bf = float(bfloat(g * sig));
+    dup[idx] = bfloat(dy * silu_bf);
+    float dy_u = float(bfloat(dy * u));
+    dgate[idx] = bfloat(dy_u * sig * (1.0f + g * (1.0f - sig)));
+}

@@ -229,15 +229,15 @@ class ToolkitModuleMixin:
             # maskから計算することも考えられるが、augmentation的な効果を期待してrank_dropoutを用いる
             scale = self._runtime_scale * (1.0 / (1.0 - self.rank_dropout))  # redundant for readability
         else:
-            scale = self._runtime_scale
+            scale = None if self.scale == 1.0 else self._runtime_scale
 
         lx = self.lora_up(lx)
 
         # handle trainable scaler method locon does
         if hasattr(self, 'scalar'):
-            scale = scale * self.scalar
+            scale = self.scalar if scale is None else (scale * self.scalar)
 
-        return lx * scale
+        return lx if scale is None else (lx * scale)
 
     def lorm_forward(self: Network, x, *args, **kwargs):
         network: Network = self.network_ref()
@@ -309,17 +309,30 @@ class ToolkitModuleMixin:
         # always cast to float32
         lora_input = x.to(self.lora_down.weight.dtype)
         lora_output = self._call_forward(lora_input)
-        multiplier = self.network_ref().torch_multiplier
+        multiplier = network.torch_multiplier
 
-        lora_output_batch_size = lora_output.size(0)
-        multiplier_batch_size = multiplier.size(0)
-        if lora_output_batch_size != multiplier_batch_size:
-            num_interleaves = lora_output_batch_size // multiplier_batch_size
-            # todo check if this is correct, do we just concat when doing cfg?
-            multiplier = multiplier.repeat_interleave(num_interleaves)
+        if (
+            self.__class__.__name__ == "LoRAModule"
+            and isinstance(network._multiplier, (int, float))
+            and multiplier.numel() == 1
+        ):
+            scaled_lora_output = (
+                lora_output
+                if network._multiplier == 1.0
+                else (lora_output * multiplier[0])
+            )
+            if scaled_lora_output.dtype != org_forwarded.dtype:
+                scaled_lora_output = scaled_lora_output.to(org_forwarded.dtype)
+        else:
+            lora_output_batch_size = lora_output.size(0)
+            multiplier_batch_size = multiplier.size(0)
+            if lora_output_batch_size != multiplier_batch_size:
+                num_interleaves = lora_output_batch_size // multiplier_batch_size
+                # todo check if this is correct, do we just concat when doing cfg?
+                multiplier = multiplier.repeat_interleave(num_interleaves)
 
-        scaled_lora_output = broadcast_and_multiply(lora_output, multiplier)
-        scaled_lora_output = scaled_lora_output.to(org_forwarded.dtype)
+            scaled_lora_output = broadcast_and_multiply(lora_output, multiplier)
+            scaled_lora_output = scaled_lora_output.to(org_forwarded.dtype)
 
         if self.__class__.__name__ == "DoRAModule":
             # ref https://github.com/huggingface/peft/blob/1e6d1d73a0850223b0916052fd8d2382a90eae5a/src/peft/tuners/lora/layer.py#L417

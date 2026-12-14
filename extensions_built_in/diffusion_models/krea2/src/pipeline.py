@@ -56,6 +56,7 @@ def pad_text_features(
         ln = f.shape[0]
         features[i, :ln] = f.to(device, dtype)
         mask[i, :ln] = 1
+    mask._krea_all_valid = all(ln == max_len for ln in lengths)
     return features, mask
 
 
@@ -208,6 +209,17 @@ def predict_velocity(
     if ref_kv_cache is not None and not reuse_ref_kv and reflen > 0:
         capture = []
 
+    all_tokens_valid = (
+        bool(getattr(text_mask, "_krea_all_valid", False))
+        and reflen == 0
+        and not reuse_ref_kv
+    )
+    pos_cache_key = (
+        (b, context.shape[1], h, w, patch)
+        if (reflen == 0 and not reuse_ref_kv)
+        else None
+    )
+
     out = model(
         img=img_tokens,
         context=context,
@@ -220,6 +232,8 @@ def predict_velocity(
         ref_kv_cache=(ref_kv_cache["kv"], ref_kv_cache["mask"])
         if reuse_ref_kv
         else None,
+        pos_cache_key=pos_cache_key,
+        all_tokens_valid=all_tokens_valid,
     )
 
     if capture is not None:

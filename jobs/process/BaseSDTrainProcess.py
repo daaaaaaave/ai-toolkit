@@ -1852,12 +1852,16 @@ class BaseSDTrainProcess(BaseTrainProcess):
         #     except ImportError:
         #         print_acc("sage attention is not installed. Using SDP instead")
 
-        if self.train_config.gradient_checkpointing:
+        gc_cfg = self.train_config.gradient_checkpointing
+        if gc_cfg and gc_cfg != "none":
             # if has method enable_gradient_checkpointing
             if hasattr(unet, 'enable_gradient_checkpointing'):
-                unet.enable_gradient_checkpointing()
+                try:
+                    unet.enable_gradient_checkpointing(gc_cfg)
+                except TypeError:
+                    unet.enable_gradient_checkpointing()
             elif hasattr(unet, 'gradient_checkpointing'):
-                unet.gradient_checkpointing = True
+                unet.gradient_checkpointing = gc_cfg
             else:
                 print("Gradient checkpointing not supported on this model")
             if isinstance(text_encoder, list):
@@ -1878,7 +1882,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.sd.refiner_unet.eval()
             if self.train_config.xformers:
                 self.sd.refiner_unet.enable_xformers_memory_efficient_attention()
-            if self.train_config.gradient_checkpointing:
+            if gc_cfg and gc_cfg != "none":
                 self.sd.refiner_unet.enable_gradient_checkpointing()
 
         if isinstance(text_encoder, list):

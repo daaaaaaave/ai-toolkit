@@ -58,6 +58,11 @@ from .util import REPO_ROOT
 TORCH = {"torch": "2.13.0", "torchvision": "0.28.0", "torchaudio": "2.11.0"}
 TORCH_TAG = "2.13"  # as it appears in flash-attn / natten wheel names
 
+# macOS has no prebuilt CUDA flash-attn / NATTEN wheel pin constraints, so use
+# current PyTorch with Apple Silicon M5 MetalPerformancePrimitives support.
+MAC_TORCH = {"torch": "2.15.0", "torchvision": "0.29.2", "torchaudio": "2.11.1"}
+MAC_TORCHCODEC = "torchcodec==1.0.0"
+
 TORCHCODEC = "torchcodec==0.15.0"
 TRITON_WINDOWS = "triton-windows>=3.7,<3.8"
 
@@ -433,9 +438,9 @@ def _build_spec(detection, allow_cpu=False):
             notes.append("Intel Mac detected — training will be extremely slow.")
         return EnvSpec(
             "mps",
-            TORCH,
+            MAC_TORCH,
             python_version="3.12",
-            extra_packages=[TORCHCODEC],
+            extra_packages=[MAC_TORCHCODEC],
             notes=notes,
         )
 

@@ -16,8 +16,9 @@ Differences from the reference (all training-driven, numerically equivalent):
     ``torch.is_grad_enabled()`` so eval/sampling never pays for it).
 """
 
-import math
+from collections import OrderedDict
 from dataclasses import dataclass
+import math
 
 import torch
 
@@ -28,6 +29,15 @@ from einops import rearrange
 from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
+
+from .metal_gqa import (
+    flash_gqa_blhd,
+    fused_rope_blhd,
+    fused_swiglu_bf16,
+    maybe_trim_mps_cache,
+    mpp_flash_available,
+    resolve_mps_checkpoint_mode,
+)
 
 
 def rope(pos: Tensor, dim: int, theta: float = 1e4, ntk: float = 1.0) -> Tensor:
@@ -216,7 +226,11 @@ class SwiGLU(torch.nn.Module):
         self.down = torch.nn.Linear(mlpdim, features, bias=bias)
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.down(F.silu(self.gate(x)) * self.up(x))
+        g = self.gate(x)
+        u = self.up(x)
+        if g.device.type == "mps" and g.dtype == torch.bfloat16 and mpp_flash_available():
+            return self.down(fused_swiglu_bf16(g, u))
+        return self.down(F.silu(g) * u)
 
 
 class Attention(torch.nn.Module):
@@ -242,8 +256,32 @@ class Attention(torch.nn.Module):
         ref_span: tuple[int, int] | None = None,
         kv_capture: list | None = None,
         kv_cache: tuple[Tensor, Tensor] | None = None,
+        use_metal_mpp: bool = False,
+        valid_mask_1d: Tensor | None = None,
     ) -> Tensor:
         q, k, v, gate = self.wq(qkv), self.wk(qkv), self.wv(qkv), self.gate(qkv)
+
+        if (
+            use_metal_mpp
+            and self.gqa
+            and self.heads == 4 * self.kvheads
+            and self.headdim == 128
+            and kv_capture is None
+            and kv_cache is None
+            and q.device.type == "mps"
+            and q.dtype == torch.bfloat16
+        ):
+            b, seqlen, _ = q.shape
+            q = q.reshape(b, seqlen, self.heads, 128)
+            k = k.reshape(b, seqlen, self.kvheads, 128)
+            v = v.reshape(b, seqlen, self.kvheads, 128)
+            q, k, v = self.qknorm(q, k, v)
+            if freqs is not None:
+                q, k = fused_rope_blhd(q, k, freqs)
+            attn_out = flash_gqa_blhd(q, k, v, valid_mask=valid_mask_1d).reshape(
+                b, seqlen, -1
+            )
+            return self.wo(attn_out * F.sigmoid(gate))
 
         q, k, v = (
             rearrange(q, "B L (H D) -> B H L D", H=self.heads),
@@ -379,8 +417,16 @@ class SingleStreamBlock(nn.Module):
         ref_span: tuple[int, int] | None = None,
         kv_capture: list | None = None,
         kv_cache: tuple[Tensor, Tensor] | None = None,
+        use_metal_mpp: bool = False,
+        valid_mask_1d: Tensor | None = None,
     ) -> Tensor:
-        attn_kwargs = dict(ref_span=ref_span, kv_capture=kv_capture, kv_cache=kv_cache)
+        attn_kwargs = dict(
+            ref_span=ref_span,
+            kv_capture=kv_capture,
+            kv_cache=kv_cache,
+            use_metal_mpp=use_metal_mpp,
+            valid_mask_1d=valid_mask_1d,
+        )
         # ``vec`` is the (B, 1, 6*features) modulation input, or a tuple
         # ``(vec, refvec, split)`` for reference-image conditioning: tokens
         # ``[:split]`` (text + noisy image) are modulated with ``vec`` while
@@ -432,6 +478,8 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         super().__init__()
         self.config = config
         self.gradient_checkpointing = False
+        self._rope_freqs_cache: OrderedDict = OrderedDict()
+        self._last_mps_bucket_len: int | None = None
 
         headdim = config.features // config.heads
         axes = [
@@ -494,8 +542,12 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
     def dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
 
-    def enable_gradient_checkpointing(self):
-        self.gradient_checkpointing = True
+    def _apply(self, fn, recurse=True):
+        self._rope_freqs_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def enable_gradient_checkpointing(self, mode=True):
+        self.gradient_checkpointing = mode
 
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
@@ -511,6 +563,8 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         isolate_refs: bool = False,
         ref_kv_capture: list | None = None,
         ref_kv_cache: tuple[list, Tensor] | None = None,
+        pos_cache_key: tuple | None = None,
+        all_tokens_valid: bool = False,
     ) -> Tensor:
         img = self.first(img)
         t = self.tmlp(temb(t, self.config.tdim, device=img.device, dtype=img.dtype))
@@ -523,14 +577,6 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
 
         txtlen, imglen = context.shape[1], img.shape[1]
         combined = torch.cat((context, img), dim=1)
-
-        # Pad combined sequence to a multiple of 256 to stabilize compiled kernel shapes.
-        fulllen = combined.shape[1]
-        _padlen = (-fulllen) % 256
-        if _padlen > 0:
-            combined = F.pad(combined, (0, 0, 0, _padlen))
-            mask = F.pad(mask, (0, _padlen), value=False)
-            pos = F.pad(pos, (0, 0, 0, _padlen))
 
         blockvec = tvec
         if reflen > 0:
@@ -548,6 +594,96 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
                 )
             )
             blockvec = (tvec, self.tproj(t0), txtlen + imglen - reflen)
+
+        kvheads = (
+            self.config.kvheads if self.config.kvheads is not None else self.config.heads
+        )
+        headdim = self.config.features // self.config.heads
+        use_metal_fast = (
+            combined.device.type == "mps"
+            and combined.dtype == torch.bfloat16
+            and headdim == 128
+            and self.config.heads == 4 * kvheads
+            and ref_kv_capture is None
+            and ref_kv_cache is None
+            and not (reflen > 0 and isolate_refs)
+            and mpp_flash_available()
+        )
+
+        if use_metal_fast:
+            seq_len = combined.shape[1]
+            if (
+                self._last_mps_bucket_len is not None
+                and self._last_mps_bucket_len != seq_len
+            ):
+                maybe_trim_mps_cache()
+            self._last_mps_bucket_len = seq_len
+
+            valid_1d = None if all_tokens_valid else (mask.bool() if mask is not None else None)
+            if pos_cache_key is not None:
+                cache_key = (
+                    pos.device.type,
+                    pos.device.index,
+                    self.posemb.theta,
+                    self.posemb.ntk,
+                    pos_cache_key,
+                )
+                freqs = self._rope_freqs_cache.get(cache_key)
+                if freqs is None or freqs.device != pos.device:
+                    freqs = self.posemb(pos)
+                    self._rope_freqs_cache[cache_key] = freqs
+                    while len(self._rope_freqs_cache) > 32:
+                        self._rope_freqs_cache.popitem(last=False)
+                else:
+                    self._rope_freqs_cache.move_to_end(cache_key)
+            else:
+                freqs = self.posemb(pos)
+
+            ckpt_mode = (
+                resolve_mps_checkpoint_mode(
+                    self.gradient_checkpointing,
+                    combined.shape[0] * seq_len,
+                    True,
+                    len(self.blocks),
+                )
+                if torch.is_grad_enabled()
+                else "none"
+            )
+            for idx, block in enumerate(self.blocks):
+                use_ckpt = ckpt_mode == "full" or (
+                    ckpt_mode == "stride_2" and idx % 2 == 0
+                )
+                if use_ckpt:
+                    combined = checkpoint(
+                        block,
+                        combined,
+                        blockvec,
+                        freqs,
+                        None,
+                        use_metal_mpp=True,
+                        valid_mask_1d=valid_1d,
+                        use_reentrant=False,
+                    )
+                else:
+                    combined = block(
+                        combined,
+                        blockvec,
+                        freqs,
+                        None,
+                        use_metal_mpp=True,
+                        valid_mask_1d=valid_1d,
+                    )
+
+            final = self.last(combined, t)
+            return final[:, txtlen : txtlen + imglen - reflen, :]
+
+        # Pad combined sequence to a multiple of 256 to stabilize compiled kernel shapes.
+        fulllen = combined.shape[1]
+        _padlen = (-fulllen) % 256
+        if _padlen > 0:
+            combined = F.pad(combined, (0, 0, 0, _padlen))
+            mask = F.pad(mask, (0, _padlen), value=False)
+            pos = F.pad(pos, (0, 0, 0, _padlen))
 
         padmask = mask  # (B, L) key-padding mask, incl. the 256-alignment pad
         mask = _mask(mask)
@@ -588,8 +724,29 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
 
         freqs = self.posemb(pos)
 
-        for block, blockkv in zip(self.blocks, blockcaches):
-            if self.gradient_checkpointing and torch.is_grad_enabled():
+        if combined.device.type == "mps" and torch.is_grad_enabled():
+            fallback_ckpt = resolve_mps_checkpoint_mode(
+                self.gradient_checkpointing,
+                combined.shape[0] * combined.shape[1],
+                False,
+                len(self.blocks),
+            )
+        else:
+            fallback_ckpt = (
+                "full"
+                if (
+                    bool(self.gradient_checkpointing)
+                    and self.gradient_checkpointing != "none"
+                    and torch.is_grad_enabled()
+                )
+                else "none"
+            )
+
+        for idx, (block, blockkv) in enumerate(zip(self.blocks, blockcaches)):
+            use_ckpt = fallback_ckpt == "full" or (
+                fallback_ckpt == "stride_2" and idx % 2 == 0
+            )
+            if use_ckpt:
                 combined = checkpoint(
                     block,
                     combined,
