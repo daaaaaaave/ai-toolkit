@@ -4,6 +4,8 @@ import pkgutil
 from typing import List
 
 from toolkit.paths import TOOLKIT_ROOT
+from toolkit.util.torch_compat import apply_torch_compat_patches
+apply_torch_compat_patches()
 
 
 class Extension(object):
@@ -49,9 +51,12 @@ def get_all_extensions() -> List[Extension]:
     return all_extension_classes
 
 
-def get_all_extensions_process_dict():
+def get_all_extensions_process_dict(only_uids=None):
     all_extensions = get_all_extensions()
+    allowed = set(only_uids) if only_uids is not None else None
     process_dict = {}
     for extension in all_extensions:
+        if allowed is not None and extension.uid not in allowed:
+            continue
         process_dict[extension.uid] = extension.get_process()
     return process_dict

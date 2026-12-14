@@ -1860,13 +1860,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if isinstance(gc_cfg, str):
                     import inspect
                     try:
-                        params = list(inspect.signature(unet.enable_gradient_checkpointing).parameters.values())
+                        gc_sig_params = list(inspect.signature(unet.enable_gradient_checkpointing).parameters.values())
                     except (TypeError, ValueError):
-                        params = []
+                        gc_sig_params = []
                     # Diffusers ModelMixin defines `enable_gradient_checkpointing(gradient_checkpointing_func=None)`
                     # expecting a callable rather than a mode string; only pass string modes to models (e.g. Krea 2)
                     # that explicitly accept a `mode` parameter.
-                    if params and params[0].name != "gradient_checkpointing_func":
+                    if gc_sig_params and gc_sig_params[0].name != "gradient_checkpointing_func":
                         unet.enable_gradient_checkpointing(gc_cfg)
                         passed_mode = True
                 if not passed_mode:
@@ -2006,7 +2006,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # models loaded from pre-quantized checkpoints (e.g. comfy convrot/nvfp4
                 # imports) never set model_config.quantize, so detect their layers too
                 model_is_prequantized = any(
-                    getattr(m, 'is_ostris_quantized', False) for m in unet.modules()
+                    getattr(m, 'is_ostris_quantized', False) or getattr(m, '_mps_base_quant_mode', None) is not None
+                    for m in unet.modules()
                 ) if unet is not None else False
                 if self.model_config.quantize or self.model_config.layer_offloading or model_is_prequantized:
                     # todo find a way around this

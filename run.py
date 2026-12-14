@@ -30,6 +30,8 @@ os.environ['DISABLE_TELEMETRY'] = 'YES'
 
 # set torch to trace mode
 import torch
+from toolkit.util.torch_compat import apply_torch_compat_patches
+apply_torch_compat_patches()
     
 # check if we have DEBUG_TOOLKIT in env
 if os.environ.get("DEBUG_TOOLKIT", "0") == "1":

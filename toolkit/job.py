@@ -1,5 +1,8 @@
 from typing import Union, OrderedDict
 
+from toolkit.util.torch_compat import apply_torch_compat_patches
+apply_torch_compat_patches()
+
 from toolkit.config import get_config
 
 
