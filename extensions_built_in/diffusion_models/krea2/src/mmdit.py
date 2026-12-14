@@ -23,6 +23,7 @@ import math
 import torch
 
 from toolkit.models.v2._mixin import OstrisModelMixin
+from toolkit.network_mixins import extract_mps_fast_lora_spec
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -32,6 +33,10 @@ from torch.utils.checkpoint import checkpoint
 
 from .metal_gqa import (
     flash_gqa_blhd,
+    fused_packed_qkvg_attn_bf16,
+    fused_packed_swiglu_gu_bf16,
+    fused_rmsnorm_bf16,
+    fused_rmsnorm_mod_bf16,
     fused_rope_blhd,
     fused_swiglu_bf16,
     maybe_trim_mps_cache,
@@ -203,8 +208,34 @@ class RMSNorm(torch.nn.Module):
         self.scale = torch.nn.Parameter(
             torch.zeros(features, device=device, dtype=torch.float32)
         )
+        self._cached_scale_f32: Tensor | None = None
+        self._cached_scale_ptr: int = 0
+
+    def _apply(self, fn, recurse=True):
+        self._cached_scale_f32 = None
+        self._cached_scale_ptr = 0
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_scale_f32(self) -> Tensor:
+        s = self.scale
+        if s.dtype == torch.float32:
+            return s
+        ptr = s.data_ptr()
+        cached = self._cached_scale_f32
+        if cached is None or cached.device != s.device or self._cached_scale_ptr != ptr:
+            cached = s.detach().float().contiguous()
+            self._cached_scale_f32 = cached
+            self._cached_scale_ptr = ptr
+        return cached
 
     def forward(self, x: Tensor) -> Tensor:
+        if (
+            x.device.type == "mps"
+            and x.dtype == torch.bfloat16
+            and not self.scale.requires_grad
+            and mpp_flash_available()
+        ):
+            return fused_rmsnorm_bf16(x, self._get_scale_f32(), self.eps)
         t, dtype = x.float(), x.dtype
         t = F.rms_norm(
             t, (self.features,), eps=self.eps, weight=(self.scale.float() + 1.0)
@@ -224,8 +255,50 @@ class SwiGLU(torch.nn.Module):
         self.gate = torch.nn.Linear(features, mlpdim, bias=bias)
         self.up = torch.nn.Linear(features, mlpdim, bias=bias)
         self.down = torch.nn.Linear(mlpdim, features, bias=bias)
+        self._packed_gu_weight: Tensor | None = None
+
+    def _get_packed_gu_weight(self) -> Tensor | None:
+        gw = self.gate.weight
+        uw = self.up.weight
+        if (
+            gw.device.type != "mps"
+            or gw.dtype != torch.bfloat16
+            or uw.dtype != torch.bfloat16
+            or gw.requires_grad
+            or uw.requires_grad
+            or self.gate.bias is not None
+            or self.up.bias is not None
+        ):
+            return None
+        packed = self._packed_gu_weight
+        m = gw.shape[0]
+        if (
+            packed is None
+            or packed.device != gw.device
+            or packed.dtype != gw.dtype
+            or gw.data_ptr() != packed.data_ptr()
+            or uw.data_ptr() != packed[m:].data_ptr()
+        ):
+            packed = torch.cat((gw.detach(), uw.detach()), dim=0).contiguous()
+            with torch.no_grad():
+                gw.data = packed[:m]
+                uw.data = packed[m:]
+            self._packed_gu_weight = packed
+            # Immediately release the freed individual weight blocks back to Metal so
+            # packing 28 blocks never accumulates +10.5 GiB of uncoalesced pool slack.
+            torch.mps.empty_cache()
+        return packed
 
     def forward(self, x: Tensor) -> Tensor:
+        if x.device.type == "mps" and x.dtype == torch.bfloat16 and mpp_flash_available():
+            spec_g = extract_mps_fast_lora_spec(self.gate, x)
+            spec_u = extract_mps_fast_lora_spec(self.up, x)
+            if spec_g is not None and spec_u is not None:
+                w_packed = self._get_packed_gu_weight()
+                if w_packed is not None:
+                    return self.down(
+                        fused_packed_swiglu_gu_bf16(x, w_packed, spec_g, spec_u)
+                    )
         g = self.gate(x)
         u = self.up(x)
         if g.device.type == "mps" and g.dtype == torch.bfloat16 and mpp_flash_available():
@@ -247,6 +320,46 @@ class Attention(torch.nn.Module):
         self.qknorm = QKNorm(self.headdim)
         self.gqa = self.heads != self.kvheads
         self.wo = torch.nn.Linear(dim, dim, bias=bias)
+        self._packed_qkvg_weight: Tensor | None = None
+
+    def _get_packed_qkvg_weight(self) -> Tensor | None:
+        mods = (self.wq, self.wk, self.wv, self.gate)
+        if any(
+            m.weight.device.type != "mps"
+            or m.weight.dtype != torch.bfloat16
+            or m.weight.requires_grad
+            or m.bias is not None
+            for m in mods
+        ):
+            return None
+        packed = self._packed_qkvg_weight
+        q_d = self.wq.weight.shape[0]
+        k_d = self.wk.weight.shape[0]
+        v_d = self.wv.weight.shape[0]
+        spans = (
+            (0, q_d),
+            (q_d, q_d + k_d),
+            (q_d + k_d, q_d + k_d + v_d),
+            (q_d + k_d + v_d, q_d + k_d + v_d + self.gate.weight.shape[0]),
+        )
+        if (
+            packed is None
+            or packed.device != self.wq.weight.device
+            or packed.dtype != self.wq.weight.dtype
+            or any(
+                m.weight.data_ptr() != packed[s:e].data_ptr()
+                for m, (s, e) in zip(mods, spans)
+            )
+        ):
+            packed = torch.cat([m.weight.detach() for m in mods], dim=0).contiguous()
+            with torch.no_grad():
+                for m, (s, e) in zip(mods, spans):
+                    m.weight.data = packed[s:e]
+            self._packed_qkvg_weight = packed
+            # Immediately release the 4 freed individual weight blocks back to Metal so
+            # packing 28 blocks never accumulates +5.0 GiB of uncoalesced pool slack.
+            torch.mps.empty_cache()
+        return packed
 
     def forward(
         self,
@@ -259,6 +372,50 @@ class Attention(torch.nn.Module):
         use_metal_mpp: bool = False,
         valid_mask_1d: Tensor | None = None,
     ) -> Tensor:
+        if (
+            use_metal_mpp
+            and self.gqa
+            and self.heads == 4 * self.kvheads
+            and self.headdim == 128
+            and kv_capture is None
+            and kv_cache is None
+            and qkv.device.type == "mps"
+            and qkv.dtype == torch.bfloat16
+            and freqs is not None
+            and qkv.ndim == 3
+            and (qkv.shape[1] % 16) == 0
+            and not self.qknorm.qnorm.scale.requires_grad
+            and not self.qknorm.knorm.scale.requires_grad
+        ):
+            spec_q = extract_mps_fast_lora_spec(self.wq, qkv)
+            spec_k = extract_mps_fast_lora_spec(self.wk, qkv)
+            spec_v = extract_mps_fast_lora_spec(self.wv, qkv)
+            spec_g = extract_mps_fast_lora_spec(self.gate, qkv)
+            if (
+                spec_q is not None
+                and spec_k is not None
+                and spec_v is not None
+                and spec_g is not None
+            ):
+                w_qkvg = self._get_packed_qkvg_weight()
+                if w_qkvg is not None:
+                    wo_in = fused_packed_qkvg_attn_bf16(
+                        qkv,
+                        w_qkvg,
+                        self.qknorm.qnorm._get_scale_f32(),
+                        self.qknorm.knorm._get_scale_f32(),
+                        freqs,
+                        valid_mask_1d,
+                        self.heads,
+                        self.kvheads,
+                        self.qknorm.qnorm.eps,
+                        spec_q,
+                        spec_k,
+                        spec_v,
+                        spec_g,
+                    )
+                    return self.wo(wo_in)
+
         q, k, v, gate = self.wq(qkv), self.wk(qkv), self.wv(qkv), self.gate(qkv)
 
         if (
@@ -457,6 +614,33 @@ class SingleStreamBlock(nn.Module):
             return x
 
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
+        if (
+            use_metal_mpp
+            and x.device.type == "mps"
+            and x.dtype == torch.bfloat16
+            and x.ndim == 3
+            and prescale.shape == (x.shape[0], 1, x.shape[2])
+            and not self.prenorm.scale.requires_grad
+            and not self.postnorm.scale.requires_grad
+        ):
+            h_attn = fused_rmsnorm_mod_bf16(
+                x,
+                self.prenorm._get_scale_f32(),
+                prescale,
+                preshift,
+                self.prenorm.eps,
+            )
+            x = x + pregate * self.attn(h_attn, freqs, mask, **attn_kwargs)
+            h_mlp = fused_rmsnorm_mod_bf16(
+                x,
+                self.postnorm._get_scale_f32(),
+                postscale,
+                postshift,
+                self.postnorm.eps,
+            )
+            x = x + postgate * self.mlp(h_mlp)
+            return x
+
         x = x + pregate * self.attn(
             (1 + prescale) * self.prenorm(x) + preshift, freqs, mask, **attn_kwargs
         )
@@ -545,6 +729,11 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
 
     def _apply(self, fn, recurse=True):
         self._rope_freqs_cache.clear()
+        for mod in self.modules():
+            if hasattr(mod, "_packed_gu_weight"):
+                mod._packed_gu_weight = None
+            if hasattr(mod, "_packed_qkvg_weight"):
+                mod._packed_qkvg_weight = None
         return super()._apply(fn, recurse=recurse)
 
     def enable_gradient_checkpointing(self, mode=True):
@@ -612,6 +801,25 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         )
 
         if use_metal_fast:
+            orig_fulllen = combined.shape[1]
+            _pad16 = (-orig_fulllen) % 16
+            if _pad16 > 0:
+                combined = F.pad(combined, (0, 0, 0, _pad16))
+                pos = F.pad(pos, (0, 0, 0, _pad16))
+                if mask is not None:
+                    mask = F.pad(mask, (0, _pad16), value=False)
+                else:
+                    mask = F.pad(
+                        torch.ones(
+                            (combined.shape[0], orig_fulllen),
+                            dtype=torch.bool,
+                            device=combined.device,
+                        ),
+                        (0, _pad16),
+                        value=False,
+                    )
+                all_tokens_valid = False
+
             seq_len = combined.shape[1]
             if (
                 self._last_mps_bucket_len is not None
@@ -620,7 +828,15 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
                 maybe_trim_mps_cache()
             self._last_mps_bucket_len = seq_len
 
-            valid_1d = None if all_tokens_valid else (mask.bool() if mask is not None else None)
+            valid_1d = (
+                None
+                if all_tokens_valid
+                else (
+                    mask.to(dtype=torch.uint8).contiguous()
+                    if mask is not None
+                    else None
+                )
+            )
             if pos_cache_key is not None:
                 cache_key = (
                     pos.device.type,

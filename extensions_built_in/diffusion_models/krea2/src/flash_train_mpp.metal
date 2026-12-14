@@ -645,3 +645,510 @@ kernel void swiglu_bwd_bf16(
     float dy_u = float(bfloat(dy * u));
     dgate[idx] = bfloat(dy_u * sig * (1.0f + g * (1.0f - sig)));
 }
+
+// -----------------------------------------------------------------------------
+// 7. Fused Strided SwiGLU on Packed [Gate | Up] ([total_tokens, 2 * mlp_dim])
+// -----------------------------------------------------------------------------
+kernel void swiglu_gu_fwd_bf16(
+    device const bfloat* gu [[buffer(0)]],
+    device bfloat* out [[buffer(1)]],
+    constant uint& total_elems [[buffer(2)]],
+    constant uint& mlp_dim [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= total_elems) return;
+    const size_t tok = size_t(idx / mlp_dim);
+    const size_t d = size_t(idx % mlp_dim);
+    const size_t gu_base = tok * size_t(2 * mlp_dim);
+    const float g = float(gu[gu_base + d]);
+    const float u = float(gu[gu_base + size_t(mlp_dim) + d]);
+    const float silu_bf = float(bfloat(g / (1.0f + exp(-g))));
+    out[idx] = bfloat(silu_bf * u);
+}
+
+kernel void swiglu_gu_bwd_bf16(
+    device const bfloat* dout [[buffer(0)]],
+    device const bfloat* gu [[buffer(1)]],
+    device bfloat* dgu [[buffer(2)]],
+    constant uint& total_elems [[buffer(3)]],
+    constant uint& mlp_dim [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= total_elems) return;
+    const size_t tok = size_t(idx / mlp_dim);
+    const size_t d = size_t(idx % mlp_dim);
+    const size_t gu_base = tok * size_t(2 * mlp_dim);
+    const float dy = float(dout[idx]);
+    const float g = float(gu[gu_base + d]);
+    const float u = float(gu[gu_base + size_t(mlp_dim) + d]);
+    const float sig = 1.0f / (1.0f + exp(-g));
+    const float silu_bf = float(bfloat(g * sig));
+    dgu[gu_base + size_t(mlp_dim) + d] = bfloat(dy * silu_bf);
+    const float dy_u = float(bfloat(dy * u));
+    dgu[gu_base + d] = bfloat(dy_u * sig * (1.0f + g * (1.0f - sig)));
+}
+
+// -----------------------------------------------------------------------------
+// 8. Fused BF16 RMSNorm (eliminates x.float() FP32 save & cast kernels)
+//    Grid: (256 * num_rows, 1, 1), Threadgroup: (256, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void rmsnorm_fwd_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    device float* rstd_out [[buffer(3)]],
+    constant int& num_rows [[buffer(4)]],
+    constant int& features [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (int(row) >= num_rows) return;
+    const int tid = int(sg * 32 + lane);
+    const size_t base = size_t(row) * size_t(features);
+
+    float sum_sq = 0.0f;
+    for (int d = tid; d < features; d += 256) {
+        float v = float(x[base + size_t(d)]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    threadgroup float tg_sum[8];
+    if (lane == 0) tg_sum[sg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float total = (lane < 8) ? tg_sum[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0) {
+            tg_sum[0] = rsqrt(total / float(features) + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rstd = tg_sum[0];
+    if (tid == 0) rstd_out[row] = rstd;
+
+    for (int d = tid; d < features; d += 256) {
+        float v = float(x[base + size_t(d)]);
+        out[base + size_t(d)] = bfloat(v * rstd * (scale[d] + 1.0f));
+    }
+}
+
+kernel void rmsnorm_bwd_bf16(
+    device const bfloat* dy [[buffer(0)]],
+    device const bfloat* x [[buffer(1)]],
+    device const float* scale [[buffer(2)]],
+    device const float* rstd_in [[buffer(3)]],
+    device bfloat* dx [[buffer(4)]],
+    constant int& num_rows [[buffer(5)]],
+    constant int& features [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (int(row) >= num_rows) return;
+    const int tid = int(sg * 32 + lane);
+    const size_t base = size_t(row) * size_t(features);
+    const float rstd = rstd_in[row];
+
+    float dot = 0.0f;
+    for (int d = tid; d < features; d += 256) {
+        float xr = float(x[base + size_t(d)]) * rstd;
+        float g = float(dy[base + size_t(d)]) * (scale[d] + 1.0f);
+        dot = fma(g, xr, dot);
+    }
+    dot = simd_sum(dot);
+
+    threadgroup float tg_sum[8];
+    if (lane == 0) tg_sum[sg] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float total = (lane < 8) ? tg_sum[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0) {
+            tg_sum[0] = total / float(features);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float c = tg_sum[0];
+
+    for (int d = tid; d < features; d += 256) {
+        float xr = float(x[base + size_t(d)]) * rstd;
+        float g = float(dy[base + size_t(d)]) * (scale[d] + 1.0f);
+        dx[base + size_t(d)] = bfloat(rstd * (g - xr * c));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 9. Fused BF16 RMSNorm + Modulation: out = (1 + mod_scale) * rmsnorm(x) + mod_shift
+//    Eliminates BOTH x.float() (97.5 MiB) AND norm_out (48.75 MiB) saves per norm!
+// -----------------------------------------------------------------------------
+kernel void rmsnorm_mod_fwd_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const float* norm_scale [[buffer(1)]],
+    device const bfloat* mod_scale [[buffer(2)]],
+    device const bfloat* mod_shift [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    device float* rstd_out [[buffer(5)]],
+    constant int& num_rows [[buffer(6)]],
+    constant int& seq_len [[buffer(7)]],
+    constant int& features [[buffer(8)]],
+    constant float& eps [[buffer(9)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (int(row) >= num_rows) return;
+    const int tid = int(sg * 32 + lane);
+    const int b = int(row) / seq_len;
+    const size_t base = size_t(row) * size_t(features);
+    const size_t mod_base = size_t(b) * size_t(features);
+
+    float sum_sq = 0.0f;
+    for (int d = tid; d < features; d += 256) {
+        float v = float(x[base + size_t(d)]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+
+    threadgroup float tg_sum[8];
+    if (lane == 0) tg_sum[sg] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float total = (lane < 8) ? tg_sum[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0) {
+            tg_sum[0] = rsqrt(total / float(features) + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rstd = tg_sum[0];
+    if (tid == 0) rstd_out[row] = rstd;
+
+    for (int d = tid; d < features; d += 256) {
+        float norm_bf = float(bfloat(float(x[base + size_t(d)]) * rstd * (norm_scale[d] + 1.0f)));
+        float s = float(bfloat(1.0f + float(mod_scale[mod_base + size_t(d)])));
+        float prod_bf = float(bfloat(s * norm_bf));
+        out[base + size_t(d)] = bfloat(prod_bf + float(mod_shift[mod_base + size_t(d)]));
+    }
+}
+
+kernel void rmsnorm_mod_bwd_dx_bf16(
+    device const bfloat* dh [[buffer(0)]],
+    device const bfloat* x [[buffer(1)]],
+    device const float* norm_scale [[buffer(2)]],
+    device const bfloat* mod_scale [[buffer(3)]],
+    device const float* rstd_in [[buffer(4)]],
+    device bfloat* dx [[buffer(5)]],
+    constant int& num_rows [[buffer(6)]],
+    constant int& seq_len [[buffer(7)]],
+    constant int& features [[buffer(8)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (int(row) >= num_rows) return;
+    const int tid = int(sg * 32 + lane);
+    const int b = int(row) / seq_len;
+    const size_t base = size_t(row) * size_t(features);
+    const size_t mod_base = size_t(b) * size_t(features);
+    const float rstd = rstd_in[row];
+
+    float dot = 0.0f;
+    for (int d = tid; d < features; d += 256) {
+        float xr = float(x[base + size_t(d)]) * rstd;
+        float s = float(bfloat(1.0f + float(mod_scale[mod_base + size_t(d)])));
+        float dy_s = float(bfloat(float(dh[base + size_t(d)]) * s));
+        float g = dy_s * (norm_scale[d] + 1.0f);
+        dot = fma(g, xr, dot);
+    }
+    dot = simd_sum(dot);
+
+    threadgroup float tg_sum[8];
+    if (lane == 0) tg_sum[sg] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float total = (lane < 8) ? tg_sum[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0) {
+            tg_sum[0] = total / float(features);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float c = tg_sum[0];
+
+    for (int d = tid; d < features; d += 256) {
+        float xr = float(x[base + size_t(d)]) * rstd;
+        float s = float(bfloat(1.0f + float(mod_scale[mod_base + size_t(d)])));
+        float dy_s = float(bfloat(float(dh[base + size_t(d)]) * s));
+        float g = dy_s * (norm_scale[d] + 1.0f);
+        dx[base + size_t(d)] = bfloat(rstd * (g - xr * c));
+    }
+}
+
+kernel void rmsnorm_mod_bwd_dmod_bf16(
+    device const bfloat* dh [[buffer(0)]],
+    device const bfloat* x [[buffer(1)]],
+    device const float* norm_scale [[buffer(2)]],
+    device const float* rstd_in [[buffer(3)]],
+    device bfloat* d_mod_scale [[buffer(4)]],
+    device bfloat* d_mod_shift [[buffer(5)]],
+    constant int& seq_len [[buffer(6)]],
+    constant int& features [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]
+) {
+    const int d = int(gid.x);
+    const int tx = int(lid.x);
+    const int ty = int(lid.y);
+    const int b = int(gid.z);
+
+    float sum_ds = 0.0f;
+    float sum_db = 0.0f;
+    if (d < features) {
+        const float w = norm_scale[d] + 1.0f;
+        const size_t b_row_base = size_t(b) * size_t(seq_len);
+        for (int l = ty; l < seq_len; l += 8) {
+            const size_t row = b_row_base + size_t(l);
+            const size_t idx = row * size_t(features) + size_t(d);
+            const float dy = float(dh[idx]);
+            const float norm_bf = float(bfloat(float(x[idx]) * rstd_in[row] * w));
+            sum_db += dy;
+            sum_ds = fma(dy, norm_bf, sum_ds);
+        }
+    }
+
+    threadgroup float smem_ds[8][32];
+    threadgroup float smem_db[8][32];
+    smem_ds[ty][tx] = sum_ds;
+    smem_db[ty][tx] = sum_db;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (ty == 0 && d < features) {
+        float acc_s = 0.0f;
+        float acc_b = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            acc_s += smem_ds[k][tx];
+            acc_b += smem_db[k][tx];
+        }
+        const size_t out_idx = size_t(b) * size_t(features) + size_t(d);
+        d_mod_scale[out_idx] = bfloat(acc_s);
+        d_mod_shift[out_idx] = bfloat(acc_b);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 10. Fused QKNorm + Orthogonal RoPE + V Unpack/Pack directly on Packed QKVG
+//     qkvg layout: [total_tokens, qkvg_stride] BF16 where qkvg_stride = (2*hq + 2*hk)*128
+//       [0 .. hq*128):                  Q
+//       [hq*128 .. (hq+hk)*128):        K
+//       [(hq+hk)*128 .. (hq+2*hk)*128): V
+//       [(hq+2*hk)*128 .. qkvg_stride): Gate
+//     Grid: (32, total_tokens * (hq + 2*hk), 1), Threadgroup: (32, 4, 1)
+// -----------------------------------------------------------------------------
+kernel void qknorm_rope_from_qkvg_fwd(
+    device const bfloat* qkvg [[buffer(0)]],
+    device const float* q_scale [[buffer(1)]],
+    device const float* k_scale [[buffer(2)]],
+    device const float4* freqs [[buffer(3)]],
+    device bfloat* q_out [[buffer(4)]],
+    device bfloat* k_out [[buffer(5)]],
+    device bfloat* v_out [[buffer(6)]],
+    device float* qk_rstd [[buffer(7)]],
+    constant int& total_tokens [[buffer(8)]],
+    constant int& hq [[buffer(9)]],
+    constant int& hk [[buffer(10)]],
+    constant float& eps [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const int total_h = hq + 2 * hk;
+    const int row_head = int(gid.y);
+    if (row_head >= total_tokens * total_h) return;
+
+    const int tok = row_head / total_h;
+    const int h_all = row_head % total_h;
+    const int qkvg_stride = (2 * hq + 2 * hk) * 128;
+    const size_t src_base = size_t(tok) * size_t(qkvg_stride) + size_t(h_all * 128);
+
+    const int p0 = int(lane);
+    const int p1 = int(lane) + 32;
+    const int d0 = p0 * 2;
+    const int d1 = p1 * 2;
+
+    if (h_all >= hq + hk) {
+        const int vh = h_all - (hq + hk);
+        const size_t dst_base = (size_t(tok) * size_t(hk) + size_t(vh)) * 128;
+        v_out[dst_base + d0]     = qkvg[src_base + d0];
+        v_out[dst_base + d0 + 1] = qkvg[src_base + d0 + 1];
+        v_out[dst_base + d1]     = qkvg[src_base + d1];
+        v_out[dst_base + d1 + 1] = qkvg[src_base + d1 + 1];
+        return;
+    }
+
+    const float u0 = float(qkvg[src_base + d0]);
+    const float u1 = float(qkvg[src_base + d0 + 1]);
+    const float u2 = float(qkvg[src_base + d1]);
+    const float u3 = float(qkvg[src_base + d1 + 1]);
+
+    const float sum_sq = simd_sum(u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3);
+    const float rstd = rsqrt(sum_sq * (1.0f / 128.0f) + eps);
+    if (lane == 0) {
+        qk_rstd[size_t(tok) * size_t(hq + hk) + size_t(h_all)] = rstd;
+    }
+
+    device const float* nscale = (h_all < hq) ? q_scale : k_scale;
+    const float n0 = float(bfloat(u0 * rstd * (nscale[d0] + 1.0f)));
+    const float n1 = float(bfloat(u1 * rstd * (nscale[d0 + 1] + 1.0f)));
+    const float n2 = float(bfloat(u2 * rstd * (nscale[d1] + 1.0f)));
+    const float n3 = float(bfloat(u3 * rstd * (nscale[d1 + 1] + 1.0f)));
+
+    const float4 f0 = freqs[size_t(tok) * 64 + size_t(p0)];
+    const float4 f1 = freqs[size_t(tok) * 64 + size_t(p1)];
+
+    device bfloat* dst = (h_all < hq)
+        ? (q_out + (size_t(tok) * size_t(hq) + size_t(h_all)) * 128)
+        : (k_out + (size_t(tok) * size_t(hk) + size_t(h_all - hq)) * 128);
+
+    dst[d0]     = bfloat((f0.x * n0) + (f0.y * n1));
+    dst[d0 + 1] = bfloat((f0.z * n0) + (f0.w * n1));
+    dst[d1]     = bfloat((f1.x * n2) + (f1.y * n3));
+    dst[d1 + 1] = bfloat((f1.z * n2) + (f1.w * n3));
+}
+
+kernel void qknorm_rope_to_qkvg_bwd(
+    device const bfloat* dq_in [[buffer(0)]],
+    device const bfloat* dk_in [[buffer(1)]],
+    device const bfloat* dv_in [[buffer(2)]],
+    device const bfloat* qkvg [[buffer(3)]],
+    device const float* q_scale [[buffer(4)]],
+    device const float* k_scale [[buffer(5)]],
+    device const float4* freqs [[buffer(6)]],
+    device const float* qk_rstd [[buffer(7)]],
+    device bfloat* d_qkvg [[buffer(8)]],
+    constant int& total_tokens [[buffer(9)]],
+    constant int& hq [[buffer(10)]],
+    constant int& hk [[buffer(11)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const int total_h = hq + 2 * hk;
+    const int row_head = int(gid.y);
+    if (row_head >= total_tokens * total_h) return;
+
+    const int tok = row_head / total_h;
+    const int h_all = row_head % total_h;
+    const int qkvg_stride = (2 * hq + 2 * hk) * 128;
+    const size_t qkvg_base = size_t(tok) * size_t(qkvg_stride) + size_t(h_all * 128);
+
+    const int p0 = int(lane);
+    const int p1 = int(lane) + 32;
+    const int d0 = p0 * 2;
+    const int d1 = p1 * 2;
+
+    if (h_all >= hq + hk) {
+        const int vh = h_all - (hq + hk);
+        const size_t v_base = (size_t(tok) * size_t(hk) + size_t(vh)) * 128;
+        d_qkvg[qkvg_base + d0]     = dv_in[v_base + d0];
+        d_qkvg[qkvg_base + d0 + 1] = dv_in[v_base + d0 + 1];
+        d_qkvg[qkvg_base + d1]     = dv_in[v_base + d1];
+        d_qkvg[qkvg_base + d1 + 1] = dv_in[v_base + d1 + 1];
+        return;
+    }
+
+    device const bfloat* d_rot = (h_all < hq)
+        ? (dq_in + (size_t(tok) * size_t(hq) + size_t(h_all)) * 128)
+        : (dk_in + (size_t(tok) * size_t(hk) + size_t(h_all - hq)) * 128);
+
+    const float dy0 = float(d_rot[d0]);
+    const float dy1 = float(d_rot[d0 + 1]);
+    const float dy2 = float(d_rot[d1]);
+    const float dy3 = float(d_rot[d1 + 1]);
+
+    const float4 f0 = freqs[size_t(tok) * 64 + size_t(p0)];
+    const float4 f1 = freqs[size_t(tok) * 64 + size_t(p1)];
+
+    const float dn0 = float(bfloat((f0.x * dy0) + (f0.z * dy1)));
+    const float dn1 = float(bfloat((f0.y * dy0) + (f0.w * dy1)));
+    const float dn2 = float(bfloat((f1.x * dy2) + (f1.z * dy3)));
+    const float dn3 = float(bfloat((f1.y * dy2) + (f1.w * dy3)));
+
+    const float u0 = float(qkvg[qkvg_base + d0]);
+    const float u1 = float(qkvg[qkvg_base + d0 + 1]);
+    const float u2 = float(qkvg[qkvg_base + d1]);
+    const float u3 = float(qkvg[qkvg_base + d1 + 1]);
+    const float rstd = qk_rstd[size_t(tok) * size_t(hq + hk) + size_t(h_all)];
+
+    device const float* nscale = (h_all < hq) ? q_scale : k_scale;
+    const float g0 = dn0 * (nscale[d0] + 1.0f);
+    const float g1 = dn1 * (nscale[d0 + 1] + 1.0f);
+    const float g2 = dn2 * (nscale[d1] + 1.0f);
+    const float g3 = dn3 * (nscale[d1 + 1] + 1.0f);
+
+    const float xr0 = u0 * rstd;
+    const float xr1 = u1 * rstd;
+    const float xr2 = u2 * rstd;
+    const float xr3 = u3 * rstd;
+
+    const float c = simd_sum(g0 * xr0 + g1 * xr1 + g2 * xr2 + g3 * xr3) * (1.0f / 128.0f);
+
+    d_qkvg[qkvg_base + d0]     = bfloat(rstd * (g0 - xr0 * c));
+    d_qkvg[qkvg_base + d0 + 1] = bfloat(rstd * (g1 - xr1 * c));
+    d_qkvg[qkvg_base + d1]     = bfloat(rstd * (g2 - xr2 * c));
+    d_qkvg[qkvg_base + d1 + 1] = bfloat(rstd * (g3 - xr3 * c));
+}
+
+// -----------------------------------------------------------------------------
+// 11. Fused Attention Output Gating reading/writing Gate directly in Packed QKVG
+//     wo_in = attn_out * sigmoid(qkvg[:, gate_offset : gate_offset + q_dim])
+// -----------------------------------------------------------------------------
+kernel void attn_gate_from_qkvg_fwd(
+    device const bfloat* attn_out [[buffer(0)]],
+    device const bfloat* qkvg [[buffer(1)]],
+    device bfloat* wo_in [[buffer(2)]],
+    constant uint& total_elems [[buffer(3)]],
+    constant uint& q_dim [[buffer(4)]],
+    constant uint& qkvg_stride [[buffer(5)]],
+    constant uint& gate_offset [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= total_elems) return;
+    const size_t tok = size_t(idx / q_dim);
+    const size_t d = size_t(idx % q_dim);
+    const float a = float(attn_out[idx]);
+    const float g = float(qkvg[tok * size_t(qkvg_stride) + size_t(gate_offset) + d]);
+    const float sig_bf = float(bfloat(1.0f / (1.0f + exp(-g))));
+    wo_in[idx] = bfloat(a * sig_bf);
+}
+
+kernel void attn_gate_from_qkvg_bwd(
+    device const bfloat* d_wo_in [[buffer(0)]],
+    device const bfloat* attn_out [[buffer(1)]],
+    device const bfloat* qkvg [[buffer(2)]],
+    device bfloat* d_attn_out [[buffer(3)]],
+    device bfloat* d_qkvg [[buffer(4)]],
+    constant uint& total_elems [[buffer(5)]],
+    constant uint& q_dim [[buffer(6)]],
+    constant uint& qkvg_stride [[buffer(7)]],
+    constant uint& gate_offset [[buffer(8)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= total_elems) return;
+    const size_t tok = size_t(idx / q_dim);
+    const size_t d = size_t(idx % q_dim);
+    const size_t g_idx = tok * size_t(qkvg_stride) + size_t(gate_offset) + d;
+    const float dy = float(d_wo_in[idx]);
+    const float a = float(attn_out[idx]);
+    const float g = float(qkvg[g_idx]);
+    const float sig = 1.0f / (1.0f + exp(-g));
+    const float sig_bf = float(bfloat(sig));
+    d_attn_out[idx] = bfloat(dy * sig_bf);
+    const float dy_a = float(bfloat(dy * a));
+    d_qkvg[g_idx] = bfloat(dy_a * sig * (1.0f - sig));
+}

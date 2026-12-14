@@ -169,6 +169,158 @@ class ExtractableModuleMixin:
             self.scalar.data = torch.tensor(1.0).to(self.scalar.device, self.scalar.dtype)
 
 
+class _MPSFusedBaseAndLoRALinearFn(torch.autograd.Function):
+    """Fused frozen base Linear + LoRA on MPS using in-place `addmm_`.
+
+    Eliminates both the `x.to(float32)` activation upcast AND the full-width
+    `scaled_lora_output` / `dx_lora` intermediate buffers and `+` kernels, while
+    keeping LoRA master weights and parameter gradients in their native dtype (FP32).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: Optional[torch.Tensor],
+        w_down: torch.Tensor,
+        w_up: torch.Tensor,
+        total_scale: float,
+    ) -> torch.Tensor:
+        dt = x.dtype
+        d_in = x.shape[-1]
+        d_out = w_base.shape[0]
+        x_c = x.contiguous()
+        x_2d = x_c.reshape(-1, d_in)
+
+        if b_base is None:
+            y_2d = torch.mm(x_2d, w_base.t())
+        else:
+            y_2d = torch.nn.functional.linear(x_2d, w_base, b_base.to(dtype=dt))
+
+        wd = w_down if w_down.dtype == dt else w_down.to(dtype=dt)
+        wu = w_up if w_up.dtype == dt else w_up.to(dtype=dt)
+        lx_2d = torch.mm(x_2d, wd.t())
+        y_2d.addmm_(lx_2d, wu.t(), beta=1.0, alpha=total_scale)
+
+        ctx.save_for_backward(x_c, lx_2d, w_base, wd, wu)
+        ctx.total_scale = total_scale
+        ctx.wd_dtype = w_down.dtype
+        ctx.wu_dtype = w_up.dtype
+        return y_2d.reshape(*x_c.shape[:-1], d_out)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, lx_2d, w_base, wd, wu = ctx.saved_tensors
+        total_scale = ctx.total_scale
+        dt = x_c.dtype
+        d_in = x_c.shape[-1]
+        d_out = w_base.shape[0]
+
+        go = grad_out.to(dtype=dt).reshape(-1, d_out)
+        x_2d = x_c.reshape(-1, d_in)
+        go_scaled = go if total_scale == 1.0 else (go * total_scale)
+
+        dw_up = (
+            torch.mm(go_scaled.t(), lx_2d).to(dtype=ctx.wu_dtype)
+            if ctx.needs_input_grad[4]
+            else None
+        )
+        need_dx = ctx.needs_input_grad[0]
+        need_dwd = ctx.needs_input_grad[3]
+        if need_dx or need_dwd:
+            glx = torch.mm(go_scaled, wu)
+            dw_down = (
+                torch.mm(glx.t(), x_2d).to(dtype=ctx.wd_dtype)
+                if need_dwd
+                else None
+            )
+            if need_dx:
+                dx_2d = torch.mm(go, w_base)
+                dx_2d.addmm_(glx, wd)
+                dx = dx_2d.reshape(x_c.shape)
+            else:
+                dx = None
+        else:
+            dw_down = None
+            dx = None
+        return dx, None, None, dw_down, dw_up, None
+
+
+def _uniform_scalar_multiplier(network) -> Optional[float]:
+    """Return uniform Python float multiplier without any device sync, or None if per-sample."""
+    raw = getattr(network, "_multiplier", None)
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, (list, tuple)) and len(raw) > 0:
+        first = raw[0]
+        if isinstance(first, (int, float)) and all(
+            isinstance(v, (int, float)) and v == first for v in raw
+        ):
+            return float(first)
+    return None
+
+
+def extract_mps_fast_lora_spec(linear_mod: nn.Module, x: torch.Tensor):
+    """Inspect a frozen bias-free MPS BF16 nn.Linear for packed multi-projection fusion.
+
+    Returns:
+      - `(None, None, 0.0)` if `linear_mod` has no active LoRA delta
+      - `(w_down, w_up, total_scale)` if wrapped by an eligible `LoRAModule`
+      - `None` if ineligible (quantized, biased, trainable base, DoRA/LoKr, dropout, vector mult)
+    """
+    if (
+        not isinstance(linear_mod, nn.Linear)
+        or linear_mod.bias is not None
+        or linear_mod.weight.requires_grad
+        or linear_mod.weight.device.type != "mps"
+        or linear_mod.weight.dtype != x.dtype
+        or isinstance(x, QTensor)
+        or getattr(linear_mod, "is_ostris_quantized", False)
+    ):
+        return None
+
+    bound_self = getattr(linear_mod.forward, "__self__", None)
+    if bound_self is linear_mod:
+        return (None, None, 0.0)
+    if bound_self is None or bound_self.__class__.__name__ != "LoRAModule":
+        return None
+
+    lm = bound_self
+    net = lm.network_ref() if getattr(lm, "network_ref", None) is not None else None
+    if net is None or getattr(net, "is_lorm", False):
+        return None
+    scalar_mult = _uniform_scalar_multiplier(net)
+    if not net.is_active or net.is_merged_in or scalar_mult == 0.0:
+        return (None, None, 0.0)
+    if scalar_mult is None:
+        return None
+
+    if not (
+        isinstance(lm.lora_down, nn.Linear)
+        and isinstance(lm.lora_up, nn.Linear)
+        and lm.lora_down.bias is None
+        and lm.lora_up.bias is None
+        and lm.lora_down.weight.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and not (hasattr(lm, "lora_mid") and lm.lora_mid is not None)
+        and (lm.module_dropout is None or not lm.training)
+        and (
+            lm.dropout is None
+            or isinstance(lm.dropout, nn.Identity)
+            or not lm.training
+        )
+        and (lm.rank_dropout is None or lm.rank_dropout <= 0 or not lm.training)
+        and not hasattr(lm, "scalar")
+    ):
+        return None
+
+    return (
+        lm.lora_down.weight,
+        lm.lora_up.weight,
+        float(lm.scale) * scalar_mult,
+    )
+
+
 class _MPSFastLinearLoRAFn(torch.autograd.Function):
     """Memory-efficient MPS BF16/FP16 LoRA forward+backward with FP32 master weights.
 
@@ -368,17 +520,19 @@ class ToolkitModuleMixin:
         if self.__class__.__name__ == "LokrModule":
             return self._call_forward(x)
 
-        org_forwarded = self.org_forward(x, *args, **kwargs)
-
-        if isinstance(x, QTensor):
-            x = x.dequantize()
-
         multiplier = network.torch_multiplier
-        if (
+        scalar_mult = _uniform_scalar_multiplier(network)
+        if scalar_mult == 0.0:
+            return self.org_forward(x, *args, **kwargs)
+        is_fast_mps_lora = (
             self.__class__.__name__ == "LoRAModule"
+            and scalar_mult is not None
+            and not args
+            and not kwargs
+            and not isinstance(x, QTensor)
             and x.device.type == "mps"
             and x.dtype in (torch.bfloat16, torch.float16)
-            and self.lora_down.weight.dtype == torch.float32
+            and self.lora_down.weight.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and isinstance(self.lora_down, nn.Linear)
             and isinstance(self.lora_up, nn.Linear)
             and self.lora_down.bias is None
@@ -396,10 +550,47 @@ class ToolkitModuleMixin:
                 or not self.training
             )
             and not hasattr(self, "scalar")
-            and isinstance(network._multiplier, (int, float))
-            and multiplier.numel() == 1
-        ):
-            total_scale = float(self.scale) * float(network._multiplier)
+        )
+        if is_fast_mps_lora:
+            org_mod = self.org_module[0] if getattr(self, "org_module", None) else None
+            total_scale = float(self.scale) * scalar_mult
+            w_down = self.lora_down.weight
+            w_up = self.lora_up.weight
+            if (
+                isinstance(org_mod, nn.Linear)
+                and not getattr(org_mod, "is_ostris_quantized", False)
+                and not org_mod.weight.requires_grad
+                and org_mod.weight.dtype == x.dtype
+                and (org_mod.bias is None or not org_mod.bias.requires_grad)
+            ):
+                if not torch.is_grad_enabled() or not (
+                    x.requires_grad or w_down.requires_grad or w_up.requires_grad
+                ):
+                    dt = x.dtype
+                    d_in = x.shape[-1]
+                    x_c = x.contiguous()
+                    x_2d = x_c.reshape(-1, d_in)
+                    if org_mod.bias is None:
+                        y_2d = torch.mm(x_2d, org_mod.weight.t())
+                    else:
+                        y_2d = torch.nn.functional.linear(
+                            x_2d, org_mod.weight, org_mod.bias.to(dtype=dt)
+                        )
+                    wd = w_down if w_down.dtype == dt else w_down.to(dtype=dt)
+                    wu = w_up if w_up.dtype == dt else w_up.to(dtype=dt)
+                    y_2d.addmm_(torch.mm(x_2d, wd.t()), wu.t(), beta=1.0, alpha=total_scale)
+                    return y_2d.reshape(*x_c.shape[:-1], org_mod.weight.shape[0])
+                return _MPSFusedBaseAndLoRALinearFn.apply(
+                    x, org_mod.weight, org_mod.bias, w_down, w_up, total_scale
+                )
+
+        org_forwarded = self.org_forward(x, *args, **kwargs)
+
+        if isinstance(x, QTensor):
+            x = x.dequantize()
+
+        if is_fast_mps_lora:
+            total_scale = float(self.scale) * scalar_mult
             w_down = self.lora_down.weight
             w_up = self.lora_up.weight
             if not torch.is_grad_enabled() or not (
@@ -425,12 +616,11 @@ class ToolkitModuleMixin:
 
         if (
             self.__class__.__name__ == "LoRAModule"
-            and isinstance(network._multiplier, (int, float))
-            and multiplier.numel() == 1
+            and scalar_mult is not None
         ):
             scaled_lora_output = (
                 lora_output
-                if network._multiplier == 1.0
+                if scalar_mult == 1.0
                 else (lora_output * multiplier[0])
             )
             if scaled_lora_output.dtype != org_forwarded.dtype:
