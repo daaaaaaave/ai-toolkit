@@ -1856,12 +1856,23 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if gc_cfg and gc_cfg != "none":
             # if has method enable_gradient_checkpointing
             if hasattr(unet, 'enable_gradient_checkpointing'):
-                try:
-                    unet.enable_gradient_checkpointing(gc_cfg)
-                except TypeError:
+                passed_mode = False
+                if isinstance(gc_cfg, str):
+                    import inspect
+                    try:
+                        params = list(inspect.signature(unet.enable_gradient_checkpointing).parameters.values())
+                    except (TypeError, ValueError):
+                        params = []
+                    # Diffusers ModelMixin defines `enable_gradient_checkpointing(gradient_checkpointing_func=None)`
+                    # expecting a callable rather than a mode string; only pass string modes to models (e.g. Krea 2)
+                    # that explicitly accept a `mode` parameter.
+                    if params and params[0].name != "gradient_checkpointing_func":
+                        unet.enable_gradient_checkpointing(gc_cfg)
+                        passed_mode = True
+                if not passed_mode:
                     unet.enable_gradient_checkpointing()
             elif hasattr(unet, 'gradient_checkpointing'):
-                unet.gradient_checkpointing = gc_cfg
+                unet.gradient_checkpointing = True
             else:
                 print("Gradient checkpointing not supported on this model")
             if isinstance(text_encoder, list):

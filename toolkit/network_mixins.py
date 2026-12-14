@@ -261,44 +261,11 @@ def _uniform_scalar_multiplier(network) -> Optional[float]:
     return None
 
 
-def extract_mps_fast_lora_spec(linear_mod: nn.Module, x: torch.Tensor):
-    """Inspect a frozen bias-free MPS BF16 nn.Linear for packed multi-projection fusion.
-
-    Returns:
-      - `(None, None, 0.0)` if `linear_mod` has no active LoRA delta
-      - `(w_down, w_up, total_scale)` if wrapped by an eligible `LoRAModule`
-      - `None` if ineligible (quantized, biased, trainable base, DoRA/LoKr, dropout, vector mult)
-    """
-    if (
-        not isinstance(linear_mod, nn.Linear)
-        or linear_mod.bias is not None
-        or linear_mod.weight.requires_grad
-        or linear_mod.weight.device.type != "mps"
-        or linear_mod.weight.dtype != x.dtype
-        or isinstance(x, QTensor)
-        or getattr(linear_mod, "is_ostris_quantized", False)
-    ):
-        return None
-
-    bound_self = getattr(linear_mod.forward, "__self__", None)
-    if bound_self is linear_mod:
-        return (None, None, 0.0)
-    if bound_self is None or bound_self.__class__.__name__ != "LoRAModule":
-        return None
-
-    lm = bound_self
-    net = lm.network_ref() if getattr(lm, "network_ref", None) is not None else None
-    if net is None or getattr(net, "is_lorm", False):
-        return None
-    scalar_mult = _uniform_scalar_multiplier(net)
-    if not net.is_active or net.is_merged_in or scalar_mult == 0.0:
-        return (None, None, 0.0)
-    if scalar_mult is None:
-        return None
-
-    if not (
-        isinstance(lm.lora_down, nn.Linear)
-        and isinstance(lm.lora_up, nn.Linear)
+def _is_eligible_fast_lora_module(lm: Module) -> bool:
+    return (
+        lm.__class__.__name__ == "LoRAModule"
+        and isinstance(getattr(lm, "lora_down", None), nn.Linear)
+        and isinstance(getattr(lm, "lora_up", None), nn.Linear)
         and lm.lora_down.bias is None
         and lm.lora_up.bias is None
         and lm.lora_down.weight.dtype in (torch.float32, torch.bfloat16, torch.float16)
@@ -311,14 +278,104 @@ def extract_mps_fast_lora_spec(linear_mod: nn.Module, x: torch.Tensor):
         )
         and (lm.rank_dropout is None or lm.rank_dropout <= 0 or not lm.training)
         and not hasattr(lm, "scalar")
+    )
+
+
+def _org_forward_is_clean_passthrough_to_base(lm: Module, base_mod: nn.Module) -> bool:
+    """Verify `lm.org_forward` reaches `base_mod`'s unpatched `nn.Linear.forward` with no active inner adapters."""
+    cur_fn = getattr(lm, "org_forward", None)
+    for _ in range(8):
+        if cur_fn is None:
+            return False
+        owner = getattr(cur_fn, "__self__", None)
+        if owner is base_mod:
+            return getattr(cur_fn, "__func__", None) is nn.Linear.forward
+        if (
+            owner is None
+            or not hasattr(owner, "org_forward")
+            or not hasattr(owner, "network_ref")
+        ):
+            return False
+        inner_net = owner.network_ref() if owner.network_ref is not None else None
+        if inner_net is None:
+            return False
+        if getattr(inner_net, "is_lorm", False):
+            if inner_net.is_active:
+                return False
+        else:
+            inner_mult = _uniform_scalar_multiplier(inner_net)
+            is_noop = (
+                not inner_net.is_active
+                or inner_net.is_merged_in
+                or inner_net._multiplier == 0
+                or inner_mult == 0.0
+            )
+            if not is_noop:
+                return False
+        cur_fn = getattr(owner, "org_forward", None)
+    return False
+
+
+def extract_mps_fast_lora_spec(linear_mod: nn.Module, x: torch.Tensor):
+    """Inspect a frozen bias-free MPS BF16 nn.Linear for packed multi-projection fusion.
+
+    Walks the full `forward -> org_forward` chain so stacked adapters (such as an assistant
+    LoRA plus a trainable LoRA) are never silently bypassed:
+      - Returns `(None, None, 0.0)` if 0 adapters in the chain are active
+      - Returns `(w_down, w_up, total_scale)` if exactly 1 eligible `LoRAModule` is active
+      - Returns `None` if 2+ adapters are simultaneously active or any active wrapper is ineligible
+    """
+    if (
+        not isinstance(linear_mod, nn.Linear)
+        or linear_mod.bias is not None
+        or linear_mod.weight.requires_grad
+        or linear_mod.weight.device.type != "mps"
+        or linear_mod.weight.dtype != x.dtype
+        or isinstance(x, QTensor)
+        or getattr(linear_mod, "is_ostris_quantized", False)
     ):
         return None
 
-    return (
-        lm.lora_down.weight,
-        lm.lora_up.weight,
-        float(lm.scale) * scalar_mult,
-    )
+    active_spec = None
+    cur_fn = linear_mod.forward
+    for _ in range(8):
+        if cur_fn is None:
+            return None
+        owner = getattr(cur_fn, "__self__", None)
+        if owner is linear_mod:
+            if getattr(cur_fn, "__func__", None) is not nn.Linear.forward:
+                return None
+            return active_spec if active_spec is not None else (None, None, 0.0)
+        if (
+            owner is None
+            or not hasattr(owner, "org_forward")
+            or not hasattr(owner, "network_ref")
+        ):
+            return None
+        net = owner.network_ref() if owner.network_ref is not None else None
+        if net is None:
+            return None
+        if getattr(net, "is_lorm", False):
+            if net.is_active:
+                return None
+        else:
+            scalar_mult = _uniform_scalar_multiplier(net)
+            is_noop = (
+                not net.is_active
+                or net.is_merged_in
+                or net._multiplier == 0
+                or scalar_mult == 0.0
+            )
+            if not is_noop:
+                if active_spec is not None or scalar_mult is None or not _is_eligible_fast_lora_module(owner):
+                    return None
+                active_spec = (
+                    owner.lora_down.weight,
+                    owner.lora_up.weight,
+                    float(owner.scale) * scalar_mult,
+                )
+        cur_fn = getattr(owner, "org_forward", None)
+    return None
 
 
 class _MPSFastLinearLoRAFn(torch.autograd.Function):
@@ -562,6 +619,7 @@ class ToolkitModuleMixin:
                 and not org_mod.weight.requires_grad
                 and org_mod.weight.dtype == x.dtype
                 and (org_mod.bias is None or not org_mod.bias.requires_grad)
+                and _org_forward_is_clean_passthrough_to_base(self, org_mod)
             ):
                 if not torch.is_grad_enabled() or not (
                     x.requires_grad or w_down.requires_grad or w_up.requires_grad
