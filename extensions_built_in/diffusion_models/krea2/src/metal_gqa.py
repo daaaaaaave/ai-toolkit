@@ -123,9 +123,9 @@ def macos_available_ram_bytes() -> Optional[int]:
         count = ctypes.c_uint32(ctypes.sizeof(stats) // ctypes.sizeof(ctypes.c_int32))
         if libc.host_statistics64(host, 4, ctypes.byref(stats), ctypes.byref(count)) != 0:
             return None
+        # Note: Darwin HOST_VM_INFO64 `free_count` already includes `speculative_count`.
         pages = (
             int(stats.free_count)
-            + int(stats.speculative_count)
             + int(stats.purgeable_count)
             + int(stats.external_page_count)
         )
@@ -245,13 +245,6 @@ def resolve_mps_checkpoint_mode(
         return 11.3 + (raw - 11.3) * tok_scale
 
     if (
-        ram_gib >= 90.0
-        and batch_tokens <= 4800
-        and (headroom_gib is not None and headroom_gib >= _threshold_for("none"))
-    ):
-        return "none"
-
-    if (
         ram_gib >= 120.0
         and batch_tokens <= 4800
         and headroom_gib is None
@@ -261,7 +254,11 @@ def resolve_mps_checkpoint_mode(
     if ram_gib >= 60.0:
         if headroom_gib is None:
             return "stride_2"
-        candidates = ("stride_7", "stride_4", "stride_3", "stride_2", "inv_stride_3")
+        candidates = (
+            ("none", "stride_7", "stride_4", "stride_3", "stride_2", "inv_stride_3")
+            if (ram_gib >= 90.0 and batch_tokens <= 4800)
+            else ("stride_7", "stride_4", "stride_3", "stride_2", "inv_stride_3")
+        )
         for mode in candidates:
             thresh = _threshold_for(mode)
             if prev_mode == mode:
@@ -1681,10 +1678,12 @@ class _PackedGateUpSwiGLUDownFn(torch.autograd.Function):
         need_dwd_d = ctx.has_d and ctx.needs_input_grad[9]
         if ctx.has_d:
             lx_d, wd_d_dt, wu_d_dt = saved[-3], saved[-2], saved[-1]
-            dout_s = dout_2d if ctx.s_d == 1.0 else (dout_2d * ctx.s_d)
             if ctx.needs_input_grad[10]:
-                dwu_d = torch.mm(dout_s.t(), lx_d).to(dtype=ctx.wu_d_dtype)
-            glx_d = torch.mm(dout_s, wu_d_dt)
+                dwu_d = torch.mm(dout_2d.t(), lx_d).to(dtype=ctx.wu_d_dtype)
+                if ctx.s_d != 1.0:
+                    dwu_d.mul_(ctx.s_d)
+            wu_d_s = wu_d_dt if ctx.s_d == 1.0 else (wu_d_dt * ctx.s_d)
+            glx_d = torch.mm(dout_2d, wu_d_s)
             d_mid_2d.addmm_(glx_d, wd_d_dt)
 
         dgu_2d = torch.empty_like(gu_2d)
@@ -1725,19 +1724,23 @@ class _PackedGateUpSwiGLUDownFn(torch.autograd.Function):
             r = ctx.r
             dg = dgu_2d[:, :mlp_dim]
             du = dgu_2d[:, mlp_dim:]
-            dg_s = dg if ctx.s_g == 1.0 else (dg * ctx.s_g)
-            du_s = du if ctx.s_u == 1.0 else (du * ctx.s_u)
 
             if ctx.needs_input_grad[4]:
-                dwu_g = torch.mm(dg_s.t(), lx_both[:, :r]).to(dtype=ctx.wu_g_dtype)
+                dwu_g = torch.mm(dg.t(), lx_both[:, :r]).to(dtype=ctx.wu_g_dtype)
+                if ctx.s_g != 1.0:
+                    dwu_g.mul_(ctx.s_g)
             if ctx.needs_input_grad[7]:
-                dwu_u = torch.mm(du_s.t(), lx_both[:, r:]).to(dtype=ctx.wu_u_dtype)
+                dwu_u = torch.mm(du.t(), lx_both[:, r:]).to(dtype=ctx.wu_u_dtype)
+                if ctx.s_u != 1.0:
+                    dwu_u.mul_(ctx.s_u)
 
             need_dwd_g = ctx.needs_input_grad[3]
             need_dwd_u = ctx.needs_input_grad[6]
             if need_dx or need_dwd_g or need_dwd_u:
-                glx_g = torch.mm(dg_s, wu_g_dt)
-                glx_u = torch.mm(du_s, wu_u_dt)
+                wu_g_s = wu_g_dt if ctx.s_g == 1.0 else (wu_g_dt * ctx.s_g)
+                wu_u_s = wu_u_dt if ctx.s_u == 1.0 else (wu_u_dt * ctx.s_u)
+                glx_g = torch.mm(dg, wu_g_s)
+                glx_u = torch.mm(du, wu_u_s)
                 glx_both = torch.cat((glx_g, glx_u), dim=-1)
                 if need_dwd_g or need_dwd_u:
                     dwd_both = torch.mm(glx_both.t(), x_2d)
@@ -2096,10 +2099,12 @@ class _PackedQKVGGatedAttnWoFn(torch.autograd.Function):
         if ctx.has_o:
             lx_o, wd_o_dt, wu_o_dt = lora_saved[-3], lora_saved[-2], lora_saved[-1]
             qkvg_lora_saved = lora_saved[:-3]
-            dout_s = dout_2d if ctx.s_o == 1.0 else (dout_2d * ctx.s_o)
             if ctx.needs_input_grad[23]:
-                dwu_o = torch.mm(dout_s.t(), lx_o).to(dtype=ctx.wu_o_dtype)
-            glx_o = torch.mm(dout_s, wu_o_dt)
+                dwu_o = torch.mm(dout_2d.t(), lx_o).to(dtype=ctx.wu_o_dtype)
+                if ctx.s_o != 1.0:
+                    dwu_o.mul_(ctx.s_o)
+            wu_o_s = wu_o_dt if ctx.s_o == 1.0 else (wu_o_dt * ctx.s_o)
+            glx_o = torch.mm(dout_2d, wu_o_s)
             d_wo_in.addmm_(glx_o, wd_o_dt)
         else:
             qkvg_lora_saved = lora_saved
@@ -2194,13 +2199,15 @@ class _PackedQKVGGatedAttnWoFn(torch.autograd.Function):
                 zip(ctx.spans, wus_dt, ctx.scs)
             ):
                 d_slice = d_qkvg_2d[:, start:end]
-                d_s = d_slice if sc == 1.0 else (d_slice * sc)
                 if ctx.needs_input_grad[11 + 3 * i]:
                     dwus[i] = torch.mm(
-                        d_s.t(), lx_all[:, i * r : (i + 1) * r]
+                        d_slice.t(), lx_all[:, i * r : (i + 1) * r]
                     ).to(dtype=ctx.wu_dtypes[i])
+                    if sc != 1.0:
+                        dwus[i].mul_(sc)
                 if need_dx or need_any_dwd:
-                    glx_parts.append(torch.mm(d_s, wu_dt))
+                    wu_s = wu_dt if sc == 1.0 else (wu_dt * sc)
+                    glx_parts.append(torch.mm(d_slice, wu_s))
             if need_dx or need_any_dwd:
                 glx_all = torch.cat(glx_parts, dim=-1)
                 if need_any_dwd:
@@ -2346,4 +2353,926 @@ def fused_packed_qkvg_attn_wo_bf16(
         wd_o,
         wu_o,
         s_o,
+    )
+
+
+class _GatedResidualBF16Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        branch: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> torch.Tensor:
+        xc = x.contiguous()
+        bc = branch.contiguous()
+        gc = gate.contiguous()
+        bsz, seq_len, features = xc.shape
+        num_rows = bsz * seq_len
+        col4 = (features + 3) // 4
+        out = torch.empty_like(xc)
+        _compiled_library(0).gated_residual_fwd_bf16(
+            xc,
+            bc,
+            gc,
+            out,
+            num_rows,
+            seq_len,
+            features,
+            threads=(col4, num_rows, 1),
+            group_size=(64, 4, 1),
+        )
+        ctx.seq_len = seq_len
+        ctx.features = features
+        ctx.bsz = bsz
+        need_dgate = gate.requires_grad
+        ctx.has_branch = need_dgate
+        if need_dgate:
+            ctx.save_for_backward(gc, bc)
+        else:
+            ctx.save_for_backward(gc)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        saved = ctx.saved_tensors
+        gc = saved[0]
+        dy = grad_out.to(dtype=torch.bfloat16).contiguous()
+        bsz = ctx.bsz
+        seq_len = ctx.seq_len
+        features = ctx.features
+        num_rows = bsz * seq_len
+        col4 = (features + 3) // 4
+        lib0 = _compiled_library(0)
+
+        dx = dy if ctx.needs_input_grad[0] else None
+        d_branch = None
+        if ctx.needs_input_grad[1]:
+            d_branch = torch.empty_like(dy)
+            lib0.gated_residual_bwd_dbranch_bf16(
+                dy,
+                gc,
+                d_branch,
+                num_rows,
+                seq_len,
+                features,
+                threads=(col4, num_rows, 1),
+                group_size=(64, 4, 1),
+            )
+        d_gate = None
+        if ctx.needs_input_grad[2]:
+            bc = saved[1]
+            d_gate = torch.empty((bsz, 1, features), dtype=torch.bfloat16, device=dy.device)
+            gx = ((features + 31) // 32) * 32
+            lib0.gated_residual_bwd_dgate_bf16(
+                dy,
+                bc,
+                d_gate,
+                seq_len,
+                features,
+                threads=(gx, 8, bsz),
+                group_size=(32, 8, 1),
+            )
+        return dx, d_branch, d_gate
+
+
+def fused_gated_residual_bf16(
+    x: torch.Tensor,
+    branch: torch.Tensor,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    """Fused `x + gate * branch` for `[B, L, D]` BF16 tensors with `[B, 1, D]` gate."""
+    if not torch.is_grad_enabled() or not (
+        x.requires_grad or branch.requires_grad or gate.requires_grad
+    ):
+        xc = x.contiguous()
+        bc = branch.contiguous()
+        gc = gate.contiguous()
+        bsz, seq_len, features = xc.shape
+        num_rows = bsz * seq_len
+        col4 = (features + 3) // 4
+        out = torch.empty_like(xc)
+        _compiled_library(0).gated_residual_fwd_bf16(
+            xc,
+            bc,
+            gc,
+            out,
+            num_rows,
+            seq_len,
+            features,
+            threads=(col4, num_rows, 1),
+            group_size=(64, 4, 1),
+        )
+        return out
+    return _GatedResidualBF16Fn.apply(x, branch, gate)
+
+
+_W8A16_SCRATCH_WT: Optional[torch.Tensor] = None
+_W8A16_SCRATCH_DYS: Optional[torch.Tensor] = None
+_W8A16_DUMMY_SCALE: Optional[torch.Tensor] = None
+
+
+def _get_w8a16_scratch(wt_numel: int, dys_numel: int, device: torch.device):
+    global _W8A16_SCRATCH_WT, _W8A16_SCRATCH_DYS, _W8A16_DUMMY_SCALE
+    if _W8A16_SCRATCH_WT is None or _W8A16_SCRATCH_WT.device != device or _W8A16_SCRATCH_WT.numel() < wt_numel:
+        _W8A16_SCRATCH_WT = torch.empty((wt_numel,), dtype=torch.int8, device=device)
+    if _W8A16_SCRATCH_DYS is None or _W8A16_SCRATCH_DYS.device != device or _W8A16_SCRATCH_DYS.numel() < dys_numel:
+        _W8A16_SCRATCH_DYS = torch.empty((dys_numel,), dtype=torch.bfloat16, device=device)
+    if _W8A16_DUMMY_SCALE is None or _W8A16_DUMMY_SCALE.device != device:
+        _W8A16_DUMMY_SCALE = torch.ones((1,), dtype=torch.float32, device=device)
+    return _W8A16_SCRATCH_WT, _W8A16_SCRATCH_DYS, _W8A16_DUMMY_SCALE
+
+
+def mps_quantize_rowwise_i8(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `[N, K]` BF16 frozen base weight on GPU to `(w_i8 [N, K], sw_f32 [N])`."""
+    wc = w_bf16.detach().to(dtype=torch.bfloat16).contiguous()
+    n, k = wc.shape
+    wq = torch.empty((n, k), dtype=torch.int8, device=wc.device)
+    sw = torch.empty((n,), dtype=torch.float32, device=wc.device)
+    _compiled_library(0).quant_bf16_to_i8_rowwise(
+        wc, wq, sw, n, k, threads=(256 * n, 1, 1), group_size=(256, 1, 1)
+    )
+    return wq, sw
+
+
+def mps_i8_mm_nt(
+    x_2d: torch.Tensor,
+    wq: torch.Tensor,
+    sw: torch.Tensor,
+    mode: str = "w8a8",
+) -> torch.Tensor:
+    """Compute `x_2d [M, K] @ (wq [N, K] * sw[:, None])^T -> [M, N]` BF16 via M5 MPP TensorOps."""
+    xc = x_2d.contiguous()
+    sw_f32 = sw if (sw.dtype == torch.float32 and sw.is_contiguous()) else sw.to(dtype=torch.float32).contiguous()
+    m, k = xc.shape
+    n = wq.shape[0]
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=xc.device)
+    lib0 = _compiled_library(0)
+    gx = ((n + 63) // 64) * 128
+    gy = (m + 63) // 64
+    if mode == "w8a16":
+        lib0.gemm_bf16_x_i8_nt(
+            xc, wq, sw_f32, out, m, n, k, 1, threads=(gx, gy, 1), group_size=(128, 1, 1)
+        )
+        return out
+    xq = torch.empty((m, k), dtype=torch.int8, device=xc.device)
+    sx = torch.empty((m,), dtype=torch.float32, device=xc.device)
+    lib0.quant_bf16_to_i8_rowwise(
+        xc, xq, sx, m, k, threads=(256 * m, 1, 1), group_size=(256, 1, 1)
+    )
+    lib0.gemm_i8_nt_bf16(
+        xq, wq, sx, sw_f32, out, m, n, k, threads=(gx, gy, 1), group_size=(128, 1, 1)
+    )
+    return out
+
+
+def mps_i8_mm_nn(
+    dy_2d: torch.Tensor,
+    wq: torch.Tensor,
+    sw: torch.Tensor,
+    mode: str = "w8a8",
+) -> torch.Tensor:
+    """Compute `dy_2d [M, N] @ (wq [N, K] * sw[:, None]) -> [M, K]` BF16 reusing the same `[N, K]` `wq`."""
+    dyc = dy_2d.contiguous()
+    sw_f32 = sw if (sw.dtype == torch.float32 and sw.is_contiguous()) else sw.to(dtype=torch.float32).contiguous()
+    m, n = dyc.shape
+    k = wq.shape[1]
+    out = torch.empty((m, k), dtype=torch.bfloat16, device=dyc.device)
+    lib0 = _compiled_library(0)
+    gx = ((k + 63) // 64) * 128
+    gy = (m + 63) // 64
+    if mode == "w8a16":
+        tot = m * n
+        scratch_wt, scratch_dys, dummy_sc = _get_w8a16_scratch(k * n, tot, dyc.device)
+        wt = scratch_wt[: k * n].reshape(k, n)
+        dys = scratch_dys[:tot].reshape(m, n)
+        lib0.transpose_i8_32x32(
+            wq,
+            wt,
+            n,
+            k,
+            threads=(((k + 31) // 32) * 32, ((n + 31) // 32) * 8, 1),
+            group_size=(32, 8, 1),
+        )
+        col4 = (n + 3) // 4
+        lib0.scale_cols_bf16(
+            dyc, sw_f32, dys, m, n, threads=(col4, m, 1), group_size=(64, 4, 1)
+        )
+        lib0.gemm_bf16_x_i8_nt(
+            dys, wt, dummy_sc, out, m, k, n, 0, threads=(gx, gy, 1), group_size=(128, 1, 1)
+        )
+        return out
+    dyq = torch.empty((m, n), dtype=torch.int8, device=dyc.device)
+    sdy = torch.empty((m,), dtype=torch.float32, device=dyc.device)
+    lib0.quant_bf16_colscaled_to_i8_rowwise(
+        dyc, sw_f32, dyq, sdy, m, n, threads=(256 * m, 1, 1), group_size=(256, 1, 1)
+    )
+    lib0.gemm_i8_nn_bf16(
+        dyq, wq, sdy, out, m, k, n, threads=(gx, gy, 1), group_size=(128, 1, 1)
+    )
+    return out
+
+
+class _PackedGateUpSwiGLUDownI8Fn(torch.autograd.Function):
+    """M5 MPP INT8 (`w8a8` 136+ TOPS or `w8a16` 94 TFLOPS) packed `[gate|up]` + SwiGLU + `down` + BF16/FP32 LoRA."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq_gu: torch.Tensor,
+        sw_gu: torch.Tensor,
+        wq_down: torch.Tensor,
+        sw_down: torch.Tensor,
+        quant_mode: str,
+        wd_g: Optional[torch.Tensor],
+        wu_g: Optional[torch.Tensor],
+        s_g: float,
+        wd_u: Optional[torch.Tensor],
+        wu_u: Optional[torch.Tensor],
+        s_u: float,
+        wd_d: Optional[torch.Tensor],
+        wu_d: Optional[torch.Tensor],
+        s_d: float,
+    ) -> torch.Tensor:
+        xc = x.contiguous()
+        d_in = xc.shape[-1]
+        mlp_dim = wq_gu.shape[0] // 2
+        d_out = wq_down.shape[0]
+        x_2d = xc.reshape(-1, d_in)
+        tot = x_2d.shape[0]
+        dt = xc.dtype
+
+        gu_2d = mps_i8_mm_nt(x_2d, wq_gu, sw_gu, mode=quant_mode)
+        has_g = wd_g is not None
+        has_u = wd_u is not None
+        has_d = wd_d is not None
+        ctx.has_g = has_g
+        ctx.has_u = has_u
+        ctx.has_d = has_d
+        ctx.mlp_dim = mlp_dim
+        ctx.quant_mode = quant_mode
+
+        saved_list = [xc, gu_2d, wq_gu, sw_gu, wq_down, sw_down]
+
+        if has_g and has_u and wd_g.shape[0] == wd_u.shape[0]:
+            r = wd_g.shape[0]
+            wd_g_dt = wd_g if wd_g.dtype == dt else wd_g.to(dtype=dt)
+            wd_u_dt = wd_u if wd_u.dtype == dt else wd_u.to(dtype=dt)
+            wu_g_dt = wu_g if wu_g.dtype == dt else wu_g.to(dtype=dt)
+            wu_u_dt = wu_u if wu_u.dtype == dt else wu_u.to(dtype=dt)
+            wd_both = torch.cat((wd_g_dt, wd_u_dt), dim=0)
+            lx_both = torch.mm(x_2d, wd_both.t())
+            gu_2d[:, :mlp_dim].addmm_(lx_both[:, :r], wu_g_dt.t(), beta=1.0, alpha=s_g)
+            gu_2d[:, mlp_dim:].addmm_(lx_both[:, r:], wu_u_dt.t(), beta=1.0, alpha=s_u)
+            saved_list.extend([lx_both, wd_both, wu_g_dt, wu_u_dt])
+            ctx.mode = "both"
+            ctx.r = r
+        else:
+            ctx.mode = "separate"
+            if has_g:
+                wd_g_dt = wd_g if wd_g.dtype == dt else wd_g.to(dtype=dt)
+                wu_g_dt = wu_g if wu_g.dtype == dt else wu_g.to(dtype=dt)
+                lx_g = torch.mm(x_2d, wd_g_dt.t())
+                gu_2d[:, :mlp_dim].addmm_(lx_g, wu_g_dt.t(), beta=1.0, alpha=s_g)
+                saved_list.extend([lx_g, wd_g_dt, wu_g_dt])
+            if has_u:
+                wd_u_dt = wd_u if wd_u.dtype == dt else wd_u.to(dtype=dt)
+                wu_u_dt = wu_u if wu_u.dtype == dt else wu_u.to(dtype=dt)
+                lx_u = torch.mm(x_2d, wd_u_dt.t())
+                gu_2d[:, mlp_dim:].addmm_(lx_u, wu_u_dt.t(), beta=1.0, alpha=s_u)
+                saved_list.extend([lx_u, wd_u_dt, wu_u_dt])
+
+        mid_2d = torch.empty((tot, mlp_dim), dtype=dt, device=xc.device)
+        n_elem = tot * mlp_dim
+        _compiled_library(0).swiglu_gu_fwd_bf16(
+            gu_2d, mid_2d, n_elem, mlp_dim, threads=(n_elem, 1, 1), group_size=(256, 1, 1)
+        )
+
+        out_2d = mps_i8_mm_nt(mid_2d, wq_down, sw_down, mode=quant_mode)
+        if has_d:
+            wd_d_dt = wd_d if wd_d.dtype == dt else wd_d.to(dtype=dt)
+            wu_d_dt = wu_d if wu_d.dtype == dt else wu_d.to(dtype=dt)
+            lx_d = torch.mm(mid_2d, wd_d_dt.t())
+            out_2d.addmm_(lx_d, wu_d_dt.t(), beta=1.0, alpha=s_d)
+            saved_list.extend([lx_d, wd_d_dt, wu_d_dt])
+        del mid_2d
+
+        ctx.wd_g_dtype = wd_g.dtype if has_g else None
+        ctx.wu_g_dtype = wu_g.dtype if has_g else None
+        ctx.wd_u_dtype = wd_u.dtype if has_u else None
+        ctx.wu_u_dtype = wu_u.dtype if has_u else None
+        ctx.wd_d_dtype = wd_d.dtype if has_d else None
+        ctx.wu_d_dtype = wu_d.dtype if has_d else None
+        ctx.s_g = s_g
+        ctx.s_u = s_u
+        ctx.s_d = s_d
+        ctx.save_for_backward(*saved_list)
+        return out_2d.reshape(*xc.shape[:-1], d_out)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        saved = ctx.saved_tensors
+        xc, gu_2d, wq_gu, sw_gu, wq_down, sw_down = saved[:6]
+        dt = xc.dtype
+        d_in = xc.shape[-1]
+        mlp_dim = ctx.mlp_dim
+        qmode = ctx.quant_mode
+        x_2d = xc.reshape(-1, d_in)
+        tot = x_2d.shape[0]
+        n_elem = tot * mlp_dim
+
+        dout_2d = grad_out.to(dtype=dt).contiguous().reshape(tot, -1)
+        d_mid_2d = mps_i8_mm_nn(dout_2d, wq_down, sw_down, mode=qmode)
+
+        dwd_d = dwu_d = None
+        glx_d = None
+        # Input arg indices: 0=x, 1..5=wq/sw/mode, 6=wd_g,7=wu_g,8=s_g, 9=wd_u,10=wu_u,11=s_u, 12=wd_d,13=wu_d,14=s_d
+        need_dwd_d = ctx.has_d and ctx.needs_input_grad[12]
+        if ctx.has_d:
+            lx_d, wd_d_dt, wu_d_dt = saved[-3], saved[-2], saved[-1]
+            if ctx.needs_input_grad[13]:
+                dwu_d = torch.mm(dout_2d.t(), lx_d).to(dtype=ctx.wu_d_dtype)
+                if ctx.s_d != 1.0:
+                    dwu_d.mul_(ctx.s_d)
+            wu_d_s = wu_d_dt if ctx.s_d == 1.0 else (wu_d_dt * ctx.s_d)
+            glx_d = torch.mm(dout_2d, wu_d_s)
+            d_mid_2d.addmm_(glx_d, wd_d_dt)
+
+        dgu_2d = torch.empty_like(gu_2d)
+        lib0 = _compiled_library(0)
+        if need_dwd_d:
+            mid_tmp = torch.empty((tot, mlp_dim), dtype=dt, device=xc.device)
+            lib0.swiglu_gu_bwd_act_bf16(
+                d_mid_2d, gu_2d, dgu_2d, mid_tmp, n_elem, mlp_dim,
+                threads=(n_elem, 1, 1), group_size=(256, 1, 1),
+            )
+            del d_mid_2d
+            dwd_d = torch.mm(glx_d.t(), mid_tmp).to(dtype=ctx.wd_d_dtype)
+            del mid_tmp
+        else:
+            lib0.swiglu_gu_bwd_bf16(
+                d_mid_2d, gu_2d, dgu_2d, n_elem, mlp_dim,
+                threads=(n_elem, 1, 1), group_size=(256, 1, 1),
+            )
+            del d_mid_2d
+
+        need_dx = ctx.needs_input_grad[0]
+        dx_2d = mps_i8_mm_nn(dgu_2d, wq_gu, sw_gu, mode=qmode) if need_dx else None
+        dwd_g = dwu_g = dwd_u = dwu_u = None
+
+        if ctx.mode == "both":
+            lx_both, wd_both, wu_g_dt, wu_u_dt = saved[6], saved[7], saved[8], saved[9]
+            r = ctx.r
+            dg = dgu_2d[:, :mlp_dim]
+            du = dgu_2d[:, mlp_dim:]
+            if ctx.needs_input_grad[7]:
+                dwu_g = torch.mm(dg.t(), lx_both[:, :r]).to(dtype=ctx.wu_g_dtype)
+                if ctx.s_g != 1.0:
+                    dwu_g.mul_(ctx.s_g)
+            if ctx.needs_input_grad[10]:
+                dwu_u = torch.mm(du.t(), lx_both[:, r:]).to(dtype=ctx.wu_u_dtype)
+                if ctx.s_u != 1.0:
+                    dwu_u.mul_(ctx.s_u)
+            need_dwd_g = ctx.needs_input_grad[6]
+            need_dwd_u = ctx.needs_input_grad[9]
+            if need_dx or need_dwd_g or need_dwd_u:
+                wu_g_s = wu_g_dt if ctx.s_g == 1.0 else (wu_g_dt * ctx.s_g)
+                wu_u_s = wu_u_dt if ctx.s_u == 1.0 else (wu_u_dt * ctx.s_u)
+                glx_both = torch.cat((torch.mm(dg, wu_g_s), torch.mm(du, wu_u_s)), dim=-1)
+                if need_dwd_g or need_dwd_u:
+                    dwd_both = torch.mm(glx_both.t(), x_2d)
+                    if need_dwd_g:
+                        dwd_g = dwd_both[:r].to(dtype=ctx.wd_g_dtype)
+                    if need_dwd_u:
+                        dwd_u = dwd_both[r:].to(dtype=ctx.wd_u_dtype)
+                if dx_2d is not None:
+                    dx_2d.addmm_(glx_both, wd_both)
+        else:
+            pos = 6
+            if ctx.has_g:
+                lx_g, wd_g_dt, wu_g_dt = saved[pos], saved[pos + 1], saved[pos + 2]
+                pos += 3
+                dg = dgu_2d[:, :mlp_dim]
+                if ctx.needs_input_grad[7]:
+                    dwu_g = torch.mm(dg.t(), lx_g).to(dtype=ctx.wu_g_dtype)
+                    if ctx.s_g != 1.0:
+                        dwu_g.mul_(ctx.s_g)
+                if need_dx or ctx.needs_input_grad[6]:
+                    wu_g_s = wu_g_dt if ctx.s_g == 1.0 else (wu_g_dt * ctx.s_g)
+                    glx_g = torch.mm(dg, wu_g_s)
+                    if ctx.needs_input_grad[6]:
+                        dwd_g = torch.mm(glx_g.t(), x_2d).to(dtype=ctx.wd_g_dtype)
+                    if dx_2d is not None:
+                        dx_2d.addmm_(glx_g, wd_g_dt)
+            if ctx.has_u:
+                lx_u, wd_u_dt, wu_u_dt = saved[pos], saved[pos + 1], saved[pos + 2]
+                du = dgu_2d[:, mlp_dim:]
+                if ctx.needs_input_grad[10]:
+                    dwu_u = torch.mm(du.t(), lx_u).to(dtype=ctx.wu_u_dtype)
+                    if ctx.s_u != 1.0:
+                        dwu_u.mul_(ctx.s_u)
+                if need_dx or ctx.needs_input_grad[9]:
+                    wu_u_s = wu_u_dt if ctx.s_u == 1.0 else (wu_u_dt * ctx.s_u)
+                    glx_u = torch.mm(du, wu_u_s)
+                    if ctx.needs_input_grad[9]:
+                        dwd_u = torch.mm(glx_u.t(), x_2d).to(dtype=ctx.wd_u_dtype)
+                    if dx_2d is not None:
+                        dx_2d.addmm_(glx_u, wd_u_dt)
+
+        dx = dx_2d.reshape(xc.shape) if dx_2d is not None else None
+        return (
+            dx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dwd_g,
+            dwu_g,
+            None,
+            dwd_u,
+            dwu_u,
+            None,
+            dwd_d,
+            dwu_d,
+            None,
+        )
+
+
+def fused_packed_swiglu_gu_down_i8(
+    x: torch.Tensor,
+    wq_gu: torch.Tensor,
+    sw_gu: torch.Tensor,
+    wq_down: torch.Tensor,
+    sw_down: torch.Tensor,
+    quant_mode: str,
+    chain_gate,
+    chain_up,
+    chain_down,
+) -> torch.Tensor:
+    """Packed INT8 (`w8a8` or `w8a16`) `[gate | up]` + SwiGLU + `down` + LoRA (supports multi-LoRA eval)."""
+    any_grad = torch.is_grad_enabled() and (
+        x.requires_grad
+        or any(wd.requires_grad or wu.requires_grad for wd, wu, _ in (*chain_gate, *chain_up, *chain_down))
+    )
+    if not any_grad:
+        xc = x.contiguous()
+        d_in = xc.shape[-1]
+        mlp_dim = wq_gu.shape[0] // 2
+        d_out = wq_down.shape[0]
+        x_2d = xc.reshape(-1, d_in)
+        tot = x_2d.shape[0]
+        dt = xc.dtype
+        gu_2d = mps_i8_mm_nt(x_2d, wq_gu, sw_gu, mode=quant_mode)
+        for wd_g, wu_g, s_g in chain_gate:
+            wd = wd_g if wd_g.dtype == dt else wd_g.to(dtype=dt)
+            wu = wu_g if wu_g.dtype == dt else wu_g.to(dtype=dt)
+            gu_2d[:, :mlp_dim].addmm_(torch.mm(x_2d, wd.t()), wu.t(), beta=1.0, alpha=s_g)
+        for wd_u, wu_u, s_u in chain_up:
+            wd = wd_u if wd_u.dtype == dt else wd_u.to(dtype=dt)
+            wu = wu_u if wu_u.dtype == dt else wu_u.to(dtype=dt)
+            gu_2d[:, mlp_dim:].addmm_(torch.mm(x_2d, wd.t()), wu.t(), beta=1.0, alpha=s_u)
+        mid_2d = torch.empty((tot, mlp_dim), dtype=dt, device=xc.device)
+        n_elem = tot * mlp_dim
+        _compiled_library(0).swiglu_gu_fwd_bf16(
+            gu_2d, mid_2d, n_elem, mlp_dim, threads=(n_elem, 1, 1), group_size=(256, 1, 1)
+        )
+        out_2d = mps_i8_mm_nt(mid_2d, wq_down, sw_down, mode=quant_mode)
+        for wd_d, wu_d, s_d in chain_down:
+            wd = wd_d if wd_d.dtype == dt else wd_d.to(dtype=dt)
+            wu = wu_d if wu_d.dtype == dt else wu_d.to(dtype=dt)
+            out_2d.addmm_(torch.mm(mid_2d, wd.t()), wu.t(), beta=1.0, alpha=s_d)
+        return out_2d.reshape(*xc.shape[:-1], d_out)
+
+    wd_g, wu_g, s_g = chain_gate[0] if len(chain_gate) == 1 else (None, None, 0.0)
+    wd_u, wu_u, s_u = chain_up[0] if len(chain_up) == 1 else (None, None, 0.0)
+    wd_d, wu_d, s_d = chain_down[0] if len(chain_down) == 1 else (None, None, 0.0)
+    return _PackedGateUpSwiGLUDownI8Fn.apply(
+        x, wq_gu, sw_gu, wq_down, sw_down, quant_mode,
+        wd_g, wu_g, s_g, wd_u, wu_u, s_u, wd_d, wu_d, s_d,
+    )
+
+
+class _PackedQKVGGatedAttnWoI8Fn(torch.autograd.Function):
+    """M5 MPP INT8 (`w8a8` 136+ TOPS or `w8a16` 94 TFLOPS) `[wq|wk|wv|gate]` + QKNorm+RoPE + GQA + Gate + `wo`."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq_qkvg: torch.Tensor,
+        sw_qkvg: torch.Tensor,
+        wq_wo: torch.Tensor,
+        sw_wo: torch.Tensor,
+        quant_mode: str,
+        q_scale: torch.Tensor,
+        k_scale: torch.Tensor,
+        freqs: torch.Tensor,
+        valid_mask_u8: Optional[torch.Tensor],
+        hq: int,
+        hk: int,
+        qk_eps: float,
+        wd_q: Optional[torch.Tensor],
+        wu_q: Optional[torch.Tensor],
+        s_q: float,
+        wd_k: Optional[torch.Tensor],
+        wu_k: Optional[torch.Tensor],
+        s_k: float,
+        wd_v: Optional[torch.Tensor],
+        wu_v: Optional[torch.Tensor],
+        s_v: float,
+        wd_g: Optional[torch.Tensor],
+        wu_g: Optional[torch.Tensor],
+        s_g: float,
+        wd_o: Optional[torch.Tensor],
+        wu_o: Optional[torch.Tensor],
+        s_o: float,
+    ) -> torch.Tensor:
+        xc = x.contiguous()
+        bsz, seq_len, d_in = xc.shape
+        tot = bsz * seq_len
+        dt = xc.dtype
+        x_2d = xc.reshape(tot, d_in)
+        qkvg_2d = mps_i8_mm_nt(x_2d, wq_qkvg, sw_qkvg, mode=quant_mode)
+
+        q_dim = hq * 128
+        kv_dim = hk * 128
+        d_out = wq_wo.shape[0]
+        spans = (
+            (0, q_dim),
+            (q_dim, q_dim + kv_dim),
+            (q_dim + kv_dim, q_dim + 2 * kv_dim),
+            (q_dim + 2 * kv_dim, 2 * q_dim + 2 * kv_dim),
+        )
+        wds = (wd_q, wd_k, wd_v, wd_g)
+        wus = (wu_q, wu_k, wu_v, wu_g)
+        scs = (s_q, s_k, s_v, s_g)
+
+        all_four_same_rank = (
+            all(w is not None for w in wds)
+            and len({w.shape[0] for w in wds}) == 1
+        )
+        if all_four_same_rank:
+            r = wd_q.shape[0]
+            wds_dt = [w if w.dtype == dt else w.to(dtype=dt) for w in wds]
+            wus_dt = [w if w.dtype == dt else w.to(dtype=dt) for w in wus]
+            wd_all = torch.cat(wds_dt, dim=0)
+            lx_all = torch.mm(x_2d, wd_all.t())
+            for i, ((start, end), wu_dt, sc) in enumerate(zip(spans, wus_dt, scs)):
+                qkvg_2d[:, start:end].addmm_(
+                    lx_all[:, i * r : (i + 1) * r], wu_dt.t(), beta=1.0, alpha=sc
+                )
+            lora_saved = [lx_all, wd_all, *wus_dt]
+            ctx.lora_mode = "all4"
+            ctx.r = r
+        else:
+            lora_saved = []
+            active_flags = []
+            for (start, end), wd, wu, sc in zip(spans, wds, wus, scs):
+                if wd is not None:
+                    wd_dt = wd if wd.dtype == dt else wd.to(dtype=dt)
+                    wu_dt = wu if wu.dtype == dt else wu.to(dtype=dt)
+                    lx = torch.mm(x_2d, wd_dt.t())
+                    qkvg_2d[:, start:end].addmm_(lx, wu_dt.t(), beta=1.0, alpha=sc)
+                    lora_saved.extend([lx, wd_dt, wu_dt])
+                    active_flags.append(True)
+                else:
+                    active_flags.append(False)
+            ctx.lora_mode = "partial"
+            ctx.active_flags = tuple(active_flags)
+
+        ctx.wd_dtypes = tuple(w.dtype if w is not None else None for w in wds)
+        ctx.wu_dtypes = tuple(w.dtype if w is not None else None for w in wus)
+        ctx.scs = scs
+        ctx.spans = spans
+        ctx.hq = hq
+        ctx.hk = hk
+        ctx.s_o = s_o
+        ctx.quant_mode = quant_mode
+
+        qs_c = q_scale.contiguous()
+        ks_c = k_scale.contiguous()
+        fc = freqs.contiguous()
+        q_rot = torch.empty((bsz, seq_len, hq, 128), dtype=dt, device=xc.device)
+        k_rot = torch.empty((bsz, seq_len, hk, 128), dtype=dt, device=xc.device)
+        v_out = torch.empty((bsz, seq_len, hk, 128), dtype=dt, device=xc.device)
+        qk_rstd = torch.empty((tot, hq + hk), dtype=torch.float32, device=xc.device)
+
+        lib0 = _compiled_library(0)
+        lib0.qknorm_rope_from_qkvg_fwd(
+            qkvg_2d, qs_c, ks_c, fc, q_rot, k_rot, v_out, qk_rstd,
+            tot, hq, hk, float(qk_eps),
+            threads=(32, tot * (hq + 2 * hk), 1), group_size=(32, 4, 1),
+        )
+
+        (
+            q_c, k_c, v_c, attn_out, lse, mask_u8, orig_len, padded_len, pad16, _, _, has_mask,
+        ) = _run_flash_gqa_fwd(q_rot, k_rot, v_out, valid_mask_u8)
+        attn_valid = attn_out[:, :orig_len].contiguous() if pad16 > 0 else attn_out
+
+        wo_in_2d = torch.empty((tot, q_dim), dtype=dt, device=xc.device)
+        n_elem = tot * q_dim
+        stride = 2 * q_dim + 2 * kv_dim
+        gate_off = q_dim + 2 * kv_dim
+        lib0.attn_gate_from_qkvg_fwd(
+            attn_valid, qkvg_2d, wo_in_2d, n_elem, q_dim, stride, gate_off,
+            threads=(n_elem, 1, 1), group_size=(256, 1, 1),
+        )
+
+        out_2d = mps_i8_mm_nt(wo_in_2d, wq_wo, sw_wo, mode=quant_mode)
+        ctx.has_o = wd_o is not None
+        if ctx.has_o:
+            wd_o_dt = wd_o if wd_o.dtype == dt else wd_o.to(dtype=dt)
+            wu_o_dt = wu_o if wu_o.dtype == dt else wu_o.to(dtype=dt)
+            lx_o = torch.mm(wo_in_2d, wd_o_dt.t())
+            out_2d.addmm_(lx_o, wu_o_dt.t(), beta=1.0, alpha=s_o)
+            lora_saved.extend([lx_o, wd_o_dt, wu_o_dt])
+            ctx.wd_o_dtype = wd_o.dtype
+            ctx.wu_o_dtype = wu_o.dtype
+        del wo_in_2d
+
+        ctx.orig_len = orig_len
+        ctx.padded_len = padded_len
+        ctx.pad16 = pad16
+        ctx.has_mask = has_mask
+        base_saved = [
+            xc, wq_qkvg, sw_qkvg, wq_wo, sw_wo, qkvg_2d, qs_c, ks_c, fc, qk_rstd,
+            q_c, k_c, v_c, attn_out, attn_valid, lse,
+        ]
+        if has_mask:
+            base_saved.append(mask_u8)
+        ctx.num_base_saved = len(base_saved)
+        ctx.save_for_backward(*base_saved, *lora_saved)
+        return out_2d.reshape(bsz, seq_len, d_out)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        saved = ctx.saved_tensors
+        base_saved = saved[: ctx.num_base_saved]
+        lora_saved = saved[ctx.num_base_saved :]
+
+        if ctx.has_mask:
+            (
+                xc, wq_qkvg, sw_qkvg, wq_wo, sw_wo, qkvg_2d, qs_c, ks_c, fc, qk_rstd,
+                q_c, k_c, v_c, attn_out, attn_valid, lse, mask_u8,
+            ) = base_saved
+            mask_buf = mask_u8
+        else:
+            (
+                xc, wq_qkvg, sw_qkvg, wq_wo, sw_wo, qkvg_2d, qs_c, ks_c, fc, qk_rstd,
+                q_c, k_c, v_c, attn_out, attn_valid, lse,
+            ) = base_saved
+            mask_buf = _dummy_mask()
+
+        bsz, seq_len, d_in = xc.shape
+        tot = bsz * seq_len
+        dt = xc.dtype
+        hq = ctx.hq
+        hk = ctx.hk
+        qmode = ctx.quant_mode
+        q_dim = hq * 128
+        kv_dim = hk * 128
+        stride = 2 * q_dim + 2 * kv_dim
+        gate_off = q_dim + 2 * kv_dim
+        n_elem = tot * q_dim
+
+        dout_2d = grad_out.to(dtype=dt).contiguous().reshape(tot, -1)
+        d_wo_in = mps_i8_mm_nn(dout_2d, wq_wo, sw_wo, mode=qmode)
+
+        # Input arg offsets: 0=x, 1..12=12 fixed args, (wd_i, wu_i, s_i) start at 13, 16, 19, 22, and wo at 25, 26, 27
+        dwd_o = dwu_o = None
+        glx_o = None
+        need_dwd_o = ctx.has_o and ctx.needs_input_grad[25]
+        if ctx.has_o:
+            lx_o, wd_o_dt, wu_o_dt = lora_saved[-3], lora_saved[-2], lora_saved[-1]
+            qkvg_lora_saved = lora_saved[:-3]
+            if ctx.needs_input_grad[26]:
+                dwu_o = torch.mm(dout_2d.t(), lx_o).to(dtype=ctx.wu_o_dtype)
+                if ctx.s_o != 1.0:
+                    dwu_o.mul_(ctx.s_o)
+            wu_o_s = wu_o_dt if ctx.s_o == 1.0 else (wu_o_dt * ctx.s_o)
+            glx_o = torch.mm(dout_2d, wu_o_s)
+            d_wo_in.addmm_(glx_o, wd_o_dt)
+        else:
+            qkvg_lora_saved = lora_saved
+
+        d_qkvg_2d = torch.empty_like(qkvg_2d)
+        d_attn_out = torch.empty((bsz, seq_len, hq, 128), dtype=dt, device=xc.device)
+
+        lib0 = _compiled_library(0)
+        if need_dwd_o:
+            wo_tmp = torch.empty((tot, q_dim), dtype=dt, device=xc.device)
+            lib0.attn_gate_from_qkvg_bwd_act(
+                d_wo_in, attn_valid, qkvg_2d, d_attn_out, d_qkvg_2d, wo_tmp,
+                n_elem, q_dim, stride, gate_off,
+                threads=(n_elem, 1, 1), group_size=(256, 1, 1),
+            )
+            del d_wo_in
+            dwd_o = torch.mm(glx_o.t(), wo_tmp).to(dtype=ctx.wd_o_dtype)
+            del wo_tmp
+        else:
+            lib0.attn_gate_from_qkvg_bwd(
+                d_wo_in, attn_valid, qkvg_2d, d_attn_out, d_qkvg_2d,
+                n_elem, q_dim, stride, gate_off,
+                threads=(n_elem, 1, 1), group_size=(256, 1, 1),
+            )
+            del d_wo_in
+
+        dq_rot, dk_rot, dv_in = _run_flash_gqa_bwd(
+            d_attn_out, q_c, k_c, v_c, attn_out, lse, mask_buf,
+            ctx.has_mask, ctx.orig_len, ctx.padded_len, ctx.pad16, hk, hq,
+        )
+
+        lib0.qknorm_rope_to_qkvg_bwd(
+            dq_rot.contiguous(), dk_rot.contiguous(), dv_in.contiguous(),
+            qkvg_2d, qs_c, ks_c, fc, qk_rstd, d_qkvg_2d, tot, hq, hk,
+            threads=(32, tot * (hq + 2 * hk), 1), group_size=(32, 4, 1),
+        )
+
+        need_dx = ctx.needs_input_grad[0]
+        x_2d = xc.reshape(tot, d_in)
+        dx_2d = mps_i8_mm_nn(d_qkvg_2d, wq_qkvg, sw_qkvg, mode=qmode) if need_dx else None
+
+        dwds = [None, None, None, None]
+        dwus = [None, None, None, None]
+
+        if ctx.lora_mode == "all4":
+            lx_all, wd_all = qkvg_lora_saved[0], qkvg_lora_saved[1]
+            wus_dt = qkvg_lora_saved[2:6]
+            r = ctx.r
+            need_any_dwd = any(ctx.needs_input_grad[13 + 3 * i] for i in range(4))
+            glx_parts = []
+            for i, ((start, end), wu_dt, sc) in enumerate(
+                zip(ctx.spans, wus_dt, ctx.scs)
+            ):
+                d_slice = d_qkvg_2d[:, start:end]
+                if ctx.needs_input_grad[14 + 3 * i]:
+                    dwus[i] = torch.mm(
+                        d_slice.t(), lx_all[:, i * r : (i + 1) * r]
+                    ).to(dtype=ctx.wu_dtypes[i])
+                    if sc != 1.0:
+                        dwus[i].mul_(sc)
+                if need_dx or need_any_dwd:
+                    wu_s = wu_dt if sc == 1.0 else (wu_dt * sc)
+                    glx_parts.append(torch.mm(d_slice, wu_s))
+            if need_dx or need_any_dwd:
+                glx_all = torch.cat(glx_parts, dim=-1)
+                if need_any_dwd:
+                    dwd_all = torch.mm(glx_all.t(), x_2d)
+                    for i in range(4):
+                        if ctx.needs_input_grad[13 + 3 * i]:
+                            dwds[i] = dwd_all[i * r : (i + 1) * r].to(
+                                dtype=ctx.wd_dtypes[i]
+                            )
+                if dx_2d is not None:
+                    dx_2d.addmm_(glx_all, wd_all)
+        else:
+            pos = 0
+            for i, (active, (start, end), sc) in enumerate(
+                zip(ctx.active_flags, ctx.spans, ctx.scs)
+            ):
+                if not active:
+                    continue
+                lx_i, wd_dt, wu_dt = (
+                    qkvg_lora_saved[pos],
+                    qkvg_lora_saved[pos + 1],
+                    qkvg_lora_saved[pos + 2],
+                )
+                pos += 3
+                d_slice = d_qkvg_2d[:, start:end]
+                if ctx.needs_input_grad[14 + 3 * i]:
+                    dwus[i] = torch.mm(d_slice.t(), lx_i).to(dtype=ctx.wu_dtypes[i])
+                    if sc != 1.0:
+                        dwus[i].mul_(sc)
+                if need_dx or ctx.needs_input_grad[13 + 3 * i]:
+                    wu_s = wu_dt if sc == 1.0 else (wu_dt * sc)
+                    glx_i = torch.mm(d_slice, wu_s)
+                    if ctx.needs_input_grad[13 + 3 * i]:
+                        dwds[i] = torch.mm(glx_i.t(), x_2d).to(dtype=ctx.wd_dtypes[i])
+                    if dx_2d is not None:
+                        dx_2d.addmm_(glx_i, wd_dt)
+
+        dx = dx_2d.reshape(xc.shape) if dx_2d is not None else None
+        return (
+            dx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dwds[0],
+            dwus[0],
+            None,
+            dwds[1],
+            dwus[1],
+            None,
+            dwds[2],
+            dwus[2],
+            None,
+            dwds[3],
+            dwus[3],
+            None,
+            dwd_o,
+            dwu_o,
+            None,
+        )
+
+
+def fused_packed_qkvg_attn_wo_i8(
+    x: torch.Tensor,
+    wq_qkvg: torch.Tensor,
+    sw_qkvg: torch.Tensor,
+    wq_wo: torch.Tensor,
+    sw_wo: torch.Tensor,
+    quant_mode: str,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    freqs: torch.Tensor,
+    valid_mask_u8: Optional[torch.Tensor],
+    hq: int,
+    hk: int,
+    qk_eps: float,
+    chain_q,
+    chain_k,
+    chain_v,
+    chain_g,
+    chain_wo,
+) -> torch.Tensor:
+    """Packed INT8 (`w8a8` or `w8a16`) `[wq|wk|wv|gate]` + QKNorm+RoPE + GQA + Gate + `wo` (multi-LoRA eval)."""
+    all_chains = (chain_q, chain_k, chain_v, chain_g)
+    any_grad = torch.is_grad_enabled() and (
+        x.requires_grad
+        or any(
+            wd.requires_grad or wu.requires_grad
+            for ch in (*all_chains, chain_wo)
+            for wd, wu, _ in ch
+        )
+    )
+    if not any_grad:
+        xc = x.contiguous()
+        bsz, seq_len, d_in = xc.shape
+        tot = bsz * seq_len
+        dt = xc.dtype
+        x_2d = xc.reshape(tot, d_in)
+        qkvg_2d = mps_i8_mm_nt(x_2d, wq_qkvg, sw_qkvg, mode=quant_mode)
+        q_dim = hq * 128
+        kv_dim = hk * 128
+        spans = (
+            (0, q_dim),
+            (q_dim, q_dim + kv_dim),
+            (q_dim + kv_dim, q_dim + 2 * kv_dim),
+            (q_dim + 2 * kv_dim, 2 * q_dim + 2 * kv_dim),
+        )
+        for (start, end), ch in zip(spans, all_chains):
+            for wd, wu, sc in ch:
+                wd_dt = wd if wd.dtype == dt else wd.to(dtype=dt)
+                wu_dt = wu if wu.dtype == dt else wu.to(dtype=dt)
+                qkvg_2d[:, start:end].addmm_(torch.mm(x_2d, wd_dt.t()), wu_dt.t(), beta=1.0, alpha=sc)
+
+        q_rot = torch.empty((bsz, seq_len, hq, 128), dtype=dt, device=xc.device)
+        k_rot = torch.empty((bsz, seq_len, hk, 128), dtype=dt, device=xc.device)
+        v_out = torch.empty((bsz, seq_len, hk, 128), dtype=dt, device=xc.device)
+        qk_rstd = torch.empty((tot, hq + hk), dtype=torch.float32, device=xc.device)
+        lib0 = _compiled_library(0)
+        lib0.qknorm_rope_from_qkvg_fwd(
+            qkvg_2d, q_scale.contiguous(), k_scale.contiguous(), freqs.contiguous(),
+            q_rot, k_rot, v_out, qk_rstd, tot, hq, hk, float(qk_eps),
+            threads=(32, tot * (hq + 2 * hk), 1), group_size=(32, 4, 1),
+        )
+        _, _, _, attn_out, _, _, orig_len, _, pad16, _, _, _ = _run_flash_gqa_fwd(
+            q_rot, k_rot, v_out, valid_mask_u8
+        )
+        attn_valid = attn_out[:, :orig_len].contiguous() if pad16 > 0 else attn_out
+        wo_in_2d = torch.empty((tot, q_dim), dtype=dt, device=xc.device)
+        n_elem = tot * q_dim
+        stride = 2 * q_dim + 2 * kv_dim
+        gate_off = q_dim + 2 * kv_dim
+        lib0.attn_gate_from_qkvg_fwd(
+            attn_valid, qkvg_2d, wo_in_2d, n_elem, q_dim, stride, gate_off,
+            threads=(n_elem, 1, 1), group_size=(256, 1, 1),
+        )
+        out_2d = mps_i8_mm_nt(wo_in_2d, wq_wo, sw_wo, mode=quant_mode)
+        for wd_o, wu_o, s_o in chain_wo:
+            wd = wd_o if wd_o.dtype == dt else wd_o.to(dtype=dt)
+            wu = wu_o if wu_o.dtype == dt else wu_o.to(dtype=dt)
+            out_2d.addmm_(torch.mm(wo_in_2d, wd.t()), wu.t(), beta=1.0, alpha=s_o)
+        return out_2d.reshape(bsz, seq_len, wq_wo.shape[0])
+
+    wd_q, wu_q, s_q = chain_q[0] if len(chain_q) == 1 else (None, None, 0.0)
+    wd_k, wu_k, s_k = chain_k[0] if len(chain_k) == 1 else (None, None, 0.0)
+    wd_v, wu_v, s_v = chain_v[0] if len(chain_v) == 1 else (None, None, 0.0)
+    wd_g, wu_g, s_g = chain_g[0] if len(chain_g) == 1 else (None, None, 0.0)
+    wd_o, wu_o, s_o = chain_wo[0] if len(chain_wo) == 1 else (None, None, 0.0)
+    return _PackedQKVGGatedAttnWoI8Fn.apply(
+        x, wq_qkvg, sw_qkvg, wq_wo, sw_wo, quant_mode,
+        q_scale, k_scale, freqs, valid_mask_u8, hq, hk, qk_eps,
+        wd_q, wu_q, s_q, wd_k, wu_k, s_k, wd_v, wu_v, s_v, wd_g, wu_g, s_g, wd_o, wu_o, s_o,
     )

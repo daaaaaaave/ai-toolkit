@@ -23,7 +23,10 @@ import math
 import torch
 
 from toolkit.models.v2._mixin import OstrisModelMixin
-from toolkit.network_mixins import extract_mps_fast_lora_spec
+from toolkit.network_mixins import (
+    extract_mps_fast_lora_chain_specs,
+    extract_mps_fast_lora_spec,
+)
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -34,10 +37,13 @@ from torch.utils.checkpoint import checkpoint
 from .metal_gqa import (
     _CKPT_MODE_RANK,
     flash_gqa_blhd,
+    fused_gated_residual_bf16,
     fused_packed_qkvg_attn_bf16,
     fused_packed_qkvg_attn_wo_bf16,
+    fused_packed_qkvg_attn_wo_i8,
     fused_packed_swiglu_gu_bf16,
     fused_packed_swiglu_gu_down_bf16,
+    fused_packed_swiglu_gu_down_i8,
     fused_rmsnorm_bf16,
     fused_rmsnorm_mod_bf16,
     fused_rope_blhd,
@@ -45,6 +51,7 @@ from .metal_gqa import (
     is_mps_block_checkpointed,
     maybe_trim_mps_cache,
     mpp_flash_available,
+    mps_quantize_rowwise_i8,
     resolve_mps_checkpoint_mode,
 )
 
@@ -260,6 +267,35 @@ class SwiGLU(torch.nn.Module):
         self.up = torch.nn.Linear(features, mlpdim, bias=bias)
         self.down = torch.nn.Linear(mlpdim, features, bias=bias)
         self._packed_gu_weight: Tensor | None = None
+        self._mps_base_quant_mode: str | None = None
+        self._packed_gu_i8: tuple[Tensor, Tensor] | None = None
+        self._packed_down_i8: tuple[Tensor, Tensor] | None = None
+
+    def _ensure_packed_gu_down_i8(self) -> bool:
+        if self._packed_gu_i8 is not None and self._packed_down_i8 is not None:
+            return True
+        mods = (self.gate, self.up, self.down)
+        if any(
+            m.bias is not None
+            or m.weight.requires_grad
+            or m.weight.device.type != "mps"
+            or m.weight.dtype != torch.bfloat16
+            or m.weight.numel() == 0
+            for m in mods
+        ):
+            return False
+        gu_cat = torch.cat((self.gate.weight.detach(), self.up.weight.detach()), dim=0).contiguous()
+        self._packed_gu_i8 = mps_quantize_rowwise_i8(gu_cat)
+        del gu_cat
+        self._packed_down_i8 = mps_quantize_rowwise_i8(self.down.weight.detach())
+        empty_bf = torch.empty((0,), dtype=torch.bfloat16, device="mps")
+        with torch.no_grad():
+            for m in mods:
+                m.weight.data = empty_bf
+                m._mps_packed_i8 = True
+        self._packed_gu_weight = None
+        torch.mps.empty_cache()
+        return True
 
     def _get_packed_gu_weight(self) -> Tensor | None:
         gw = self.gate.weight
@@ -295,6 +331,29 @@ class SwiGLU(torch.nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         if x.device.type == "mps" and x.dtype == torch.bfloat16 and mpp_flash_available():
+            if self._mps_base_quant_mode in ("w8a8", "w8a16"):
+                ch_g = extract_mps_fast_lora_chain_specs(self.gate, x)
+                ch_u = extract_mps_fast_lora_chain_specs(self.up, x)
+                ch_d = extract_mps_fast_lora_chain_specs(self.down, x)
+                grad_ok = (not torch.is_grad_enabled()) or (
+                    ch_g is not None and ch_u is not None and ch_d is not None
+                    and len(ch_g) <= 1 and len(ch_u) <= 1 and len(ch_d) <= 1
+                )
+                if ch_g is not None and ch_u is not None and ch_d is not None and grad_ok:
+                    if self._ensure_packed_gu_down_i8():
+                        wq_gu, sw_gu = self._packed_gu_i8
+                        wq_down, sw_down = self._packed_down_i8
+                        return fused_packed_swiglu_gu_down_i8(
+                            x,
+                            wq_gu,
+                            sw_gu,
+                            wq_down,
+                            sw_down,
+                            self._mps_base_quant_mode,
+                            ch_g,
+                            ch_u,
+                            ch_d,
+                        )
             spec_g = extract_mps_fast_lora_spec(self.gate, x)
             spec_u = extract_mps_fast_lora_spec(self.up, x)
             if spec_g is not None and spec_u is not None:
@@ -340,6 +399,37 @@ class Attention(torch.nn.Module):
         self.gqa = self.heads != self.kvheads
         self.wo = torch.nn.Linear(dim, dim, bias=bias)
         self._packed_qkvg_weight: Tensor | None = None
+        self._mps_base_quant_mode: str | None = None
+        self._packed_qkvg_i8: tuple[Tensor, Tensor] | None = None
+        self._packed_wo_i8: tuple[Tensor, Tensor] | None = None
+
+    def _ensure_packed_qkvg_wo_i8(self) -> bool:
+        if self._packed_qkvg_i8 is not None and self._packed_wo_i8 is not None:
+            return True
+        mods = (self.wq, self.wk, self.wv, self.gate, self.wo)
+        if any(
+            m.bias is not None
+            or m.weight.requires_grad
+            or m.weight.device.type != "mps"
+            or m.weight.dtype != torch.bfloat16
+            or m.weight.numel() == 0
+            for m in mods
+        ):
+            return False
+        qkvg_cat = torch.cat(
+            [m.weight.detach() for m in (self.wq, self.wk, self.wv, self.gate)], dim=0
+        ).contiguous()
+        self._packed_qkvg_i8 = mps_quantize_rowwise_i8(qkvg_cat)
+        del qkvg_cat
+        self._packed_wo_i8 = mps_quantize_rowwise_i8(self.wo.weight.detach())
+        empty_bf = torch.empty((0,), dtype=torch.bfloat16, device="mps")
+        with torch.no_grad():
+            for m in mods:
+                m.weight.data = empty_bf
+                m._mps_packed_i8 = True
+        self._packed_qkvg_weight = None
+        torch.mps.empty_cache()
+        return True
 
     def _get_packed_qkvg_weight(self) -> Tensor | None:
         mods = (self.wq, self.wk, self.wv, self.gate)
@@ -406,6 +496,40 @@ class Attention(torch.nn.Module):
             and not self.qknorm.qnorm.scale.requires_grad
             and not self.qknorm.knorm.scale.requires_grad
         ):
+            if self._mps_base_quant_mode in ("w8a8", "w8a16"):
+                ch_q = extract_mps_fast_lora_chain_specs(self.wq, qkv)
+                ch_k = extract_mps_fast_lora_chain_specs(self.wk, qkv)
+                ch_v = extract_mps_fast_lora_chain_specs(self.wv, qkv)
+                ch_g = extract_mps_fast_lora_chain_specs(self.gate, qkv)
+                ch_o = extract_mps_fast_lora_chain_specs(self.wo, qkv)
+                all_ch = (ch_q, ch_k, ch_v, ch_g, ch_o)
+                grad_ok = (not torch.is_grad_enabled()) or all(
+                    c is not None and len(c) <= 1 for c in all_ch
+                )
+                if all(c is not None for c in all_ch) and grad_ok:
+                    if self._ensure_packed_qkvg_wo_i8():
+                        wq_qkvg, sw_qkvg = self._packed_qkvg_i8
+                        wq_wo, sw_wo = self._packed_wo_i8
+                        return fused_packed_qkvg_attn_wo_i8(
+                            qkv,
+                            wq_qkvg,
+                            sw_qkvg,
+                            wq_wo,
+                            sw_wo,
+                            self._mps_base_quant_mode,
+                            self.qknorm.qnorm._get_scale_f32(),
+                            self.qknorm.knorm._get_scale_f32(),
+                            freqs,
+                            valid_mask_1d,
+                            self.heads,
+                            self.kvheads,
+                            self.qknorm.qnorm.eps,
+                            ch_q,
+                            ch_k,
+                            ch_v,
+                            ch_g,
+                            ch_o,
+                        )
             spec_q = extract_mps_fast_lora_spec(self.wq, qkv)
             spec_k = extract_mps_fast_lora_spec(self.wk, qkv)
             spec_v = extract_mps_fast_lora_spec(self.wv, qkv)
@@ -673,7 +797,9 @@ class SingleStreamBlock(nn.Module):
                 preshift,
                 self.prenorm.eps,
             )
-            x = x + pregate * self.attn(h_attn, freqs, mask, **attn_kwargs)
+            x = fused_gated_residual_bf16(
+                x, self.attn(h_attn, freqs, mask, **attn_kwargs), pregate
+            )
             h_mlp = fused_rmsnorm_mod_bf16(
                 x,
                 self.postnorm._get_scale_f32(),
@@ -681,7 +807,7 @@ class SingleStreamBlock(nn.Module):
                 postshift,
                 self.postnorm.eps,
             )
-            x = x + postgate * self.mlp(h_mlp)
+            x = fused_gated_residual_bf16(x, self.mlp(h_mlp), postgate)
             return x
 
         x = x + pregate * self.attn(
@@ -708,6 +834,7 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         self._rope_freqs_cache: OrderedDict = OrderedDict()
         self._last_mps_bucket_len: int | None = None
         self._last_mps_ckpt_mode: str | None = None
+        self._mps_base_quant_mode: str | None = None
 
         headdim = config.features // config.heads
         axes = [
@@ -770,13 +897,44 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
     def dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
 
+    def enable_mps_base_quant(self, mode: str | None) -> None:
+        """Enable opt-in M5 MPP INT8 frozen-base packing (`'w8a16'` or `'w8a8'`) on `self.blocks`."""
+        norm = mode.strip().lower() if isinstance(mode, str) and mode.strip() else None
+        if norm in ("none", "bf16", "off", "false", "0"):
+            norm = None
+        elif norm in ("int8", "qint8", "w8a16_int8"):
+            norm = "w8a16"
+        elif norm in ("w8a8_int8", "fast_int8"):
+            norm = "w8a8"
+        elif norm not in (None, "w8a16", "w8a8"):
+            raise ValueError(f"Unsupported mps_base_quant mode: {mode!r} (expected 'w8a16', 'w8a8', or None)")
+        self._mps_base_quant_mode = norm
+        for blk in self.blocks:
+            blk.attn._mps_base_quant_mode = norm
+            blk.mlp._mps_base_quant_mode = norm
+
     def _apply(self, fn, recurse=True):
-        self._rope_freqs_cache.clear()
+        probe = torch.empty((0,), device=self.first.weight.device, dtype=self.first.weight.dtype)
+        moved_or_cast = fn(probe) is not probe
+        if moved_or_cast:
+            self._rope_freqs_cache.clear()
         for mod in self.modules():
-            if hasattr(mod, "_packed_gu_weight"):
-                mod._packed_gu_weight = None
-            if hasattr(mod, "_packed_qkvg_weight"):
-                mod._packed_qkvg_weight = None
+            if moved_or_cast:
+                if hasattr(mod, "_packed_gu_weight"):
+                    mod._packed_gu_weight = None
+                if hasattr(mod, "_packed_qkvg_weight"):
+                    mod._packed_qkvg_weight = None
+            for attr in ("_packed_gu_i8", "_packed_down_i8", "_packed_qkvg_i8", "_packed_wo_i8"):
+                pair = getattr(mod, attr, None)
+                if pair is not None:
+                    wq, sw = pair
+                    wq_new = fn(wq)
+                    sw_new = (
+                        sw
+                        if sw.device == wq_new.device and sw.dtype == torch.float32
+                        else sw.to(device=wq_new.device, dtype=torch.float32)
+                    )
+                    setattr(mod, attr, (wq_new, sw_new))
         return super()._apply(fn, recurse=recurse)
 
     def enable_gradient_checkpointing(self, mode=True):

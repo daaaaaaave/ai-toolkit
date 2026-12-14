@@ -383,7 +383,39 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
                 self.model_config.qtype = "float8"
 
         # quantize + offload + placement, all driven by model_config
-        transformer.aitk_post_load(**self.component_load_kwargs("transformer"))
+        tr_load_kwargs = self.component_load_kwargs("transformer")
+        mps_q = self.model_config.model_kwargs.get("mps_base_quant", None) or os.getenv(
+            "AITK_MPS_BASE_QUANT", None
+        )
+        if (
+            self.device_torch.type == "mps"
+            and dtype == torch.bfloat16
+            and tr_load_kwargs.get("offload", 0.0) == 0.0
+        ):
+            from .src.metal_gqa import mpp_flash_available
+
+            if mpp_flash_available():
+                if mps_q is None and tr_load_kwargs.get("qtype") in (
+                    "int8",
+                    "qint8",
+                    "w8a16",
+                    "w8a8",
+                ):
+                    mps_q = (
+                        "w8a8"
+                        if tr_load_kwargs.get("qtype") == "w8a8"
+                        else "w8a16"
+                    )
+                if mps_q is not None:
+                    tr_load_kwargs = dict(tr_load_kwargs)
+                    tr_load_kwargs["qtype"] = None
+        transformer.aitk_post_load(**tr_load_kwargs)
+        if mps_q is not None and self.device_torch.type == "mps":
+            transformer.enable_mps_base_quant(mps_q)
+            if transformer._mps_base_quant_mode is not None:
+                self.print_and_status_update(
+                    f"Enabled M5 MPP {transformer._mps_base_quant_mode.upper()} packed base weights"
+                )
         flush()
 
         tokenizer, processor, vl_processor, text_encoder = self._load_text_encoder()
