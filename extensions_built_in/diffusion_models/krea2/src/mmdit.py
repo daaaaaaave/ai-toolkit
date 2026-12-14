@@ -480,6 +480,7 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         self.gradient_checkpointing = False
         self._rope_freqs_cache: OrderedDict = OrderedDict()
         self._last_mps_bucket_len: int | None = None
+        self._last_mps_ckpt_mode: str | None = None
 
         headdim = config.features // config.heads
         axes = [
@@ -649,6 +650,15 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
                 if torch.is_grad_enabled()
                 else "none"
             )
+            if torch.is_grad_enabled():
+                if (
+                    self._last_mps_ckpt_mode in ("none", "stride_2")
+                    and ckpt_mode == "full"
+                ) or (
+                    self._last_mps_ckpt_mode == "none" and ckpt_mode == "stride_2"
+                ):
+                    maybe_trim_mps_cache(slack_bytes=1024 ** 3)
+                self._last_mps_ckpt_mode = ckpt_mode
             for idx, block in enumerate(self.blocks):
                 use_ckpt = ckpt_mode == "full" or (
                     ckpt_mode == "stride_2" and idx % 2 == 0

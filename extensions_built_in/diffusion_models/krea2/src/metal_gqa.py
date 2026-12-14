@@ -9,6 +9,7 @@ materialization, `repeat_interleave(4)` KV expansion, and extra `silu(gate)` / u
 
 from __future__ import annotations
 
+import ctypes
 from functools import lru_cache
 from pathlib import Path
 import platform
@@ -71,6 +72,76 @@ def macos_total_ram_bytes() -> int:
         return 0
 
 
+class _MachVMStatistics64(ctypes.Structure):
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _mach_vm_handle():
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    page_size = ctypes.c_ulong(0)
+    host = libc.mach_host_self()
+    libc.host_page_size(host, ctypes.byref(page_size))
+    return libc, host, int(page_size.value or 16384)
+
+
+def macos_available_ram_bytes() -> Optional[int]:
+    """Return unallocated + purgeable system RAM bytes via Mach HOST_VM_INFO64 (~8 us)."""
+    try:
+        libc, host, page_size = _mach_vm_handle()
+        stats = _MachVMStatistics64()
+        count = ctypes.c_uint32(ctypes.sizeof(stats) // ctypes.sizeof(ctypes.c_int32))
+        if libc.host_statistics64(host, 4, ctypes.byref(stats), ctypes.byref(count)) != 0:
+            return None
+        pages = int(stats.free_count) + int(stats.speculative_count) + int(stats.purgeable_count)
+        return pages * page_size
+    except Exception:
+        return None
+
+
+def mps_usable_activation_headroom_gib() -> Optional[float]:
+    """Estimate GiB safely usable for saved activations without swap or IOGPU paging."""
+    if not torch.backends.mps.is_available():
+        return None
+    try:
+        active = int(torch.mps.current_allocated_memory())
+        driver = int(torch.mps.driver_allocated_memory())
+        rec_max = int(torch.mps.recommended_max_memory())
+        mps_pool_free = max(0, driver - active)
+        metal_headroom = max(0, rec_max - active)
+        sys_free = macos_available_ram_bytes()
+        if sys_free is None:
+            return metal_headroom / float(1024 ** 3)
+        return min(sys_free + mps_pool_free, metal_headroom) / float(1024 ** 3)
+    except Exception:
+        return None
+
+
 def resolve_mps_checkpoint_mode(
     requested_mode: Union[bool, str, None],
     batch_tokens: int,
@@ -79,9 +150,14 @@ def resolve_mps_checkpoint_mode(
 ) -> str:
     """Resolve per-forward MPS activation checkpointing mode ('none', 'stride_2', 'full').
 
-    Safety contract: if a full-size backbone (`num_layers >= 16`) falls back off the M5 MPP
-    GQA kernel on MPS, force `'full'` checkpointing so stock `MATH` SDPA (~3.8 GiB/block)
-    can never exhaust unified memory.
+    Safety contract:
+      1. If a full-size backbone (`num_layers >= 16`) falls back off the M5 MPP GQA kernel on
+         MPS, force `'full'` checkpointing so stock `MATH` SDPA (~3.8 GiB/block) never OOMs.
+      2. Under `'auto'`, keep 96 GB desktop Macs on `'stride_2'` (~44–46 GiB total driver, leaving
+         ~50 GB free for macOS, apps, and sibling GPU jobs) rather than `'none'` (~56–58 GiB),
+         reserving `'none'` under `'auto'` for >=128 GB Macs with >=48 GiB activation headroom.
+      3. If concurrent desktop/GPU workloads drop live activation headroom below 30 GiB, step
+         down automatically from `'stride_2'` to `'full'` (~30 GiB total driver) to prevent swap.
     """
     if not use_mpp_fast:
         if num_layers >= 16:
@@ -99,9 +175,19 @@ def resolve_mps_checkpoint_mode(
 
     # requested_mode in ("auto", None) or unrecognized string
     ram_gib = macos_total_ram_bytes() / float(1024 ** 3)
-    if ram_gib >= 90.0 and batch_tokens <= 4800:
+    headroom_gib = mps_usable_activation_headroom_gib()
+
+    if (
+        ram_gib >= 120.0
+        and batch_tokens <= 4800
+        and (headroom_gib is None or headroom_gib >= 48.0)
+    ):
         return "none"
-    if ram_gib >= 60.0 and batch_tokens <= 9600:
+    if (
+        ram_gib >= 60.0
+        and batch_tokens <= 9600
+        and (headroom_gib is None or headroom_gib >= 30.0)
+    ):
         return "stride_2"
     return "full"
 

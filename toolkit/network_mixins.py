@@ -169,6 +169,72 @@ class ExtractableModuleMixin:
             self.scalar.data = torch.tensor(1.0).to(self.scalar.device, self.scalar.dtype)
 
 
+class _MPSFastLinearLoRAFn(torch.autograd.Function):
+    """Memory-efficient MPS BF16/FP16 LoRA forward+backward with FP32 master weights.
+
+    BaseSDTrainProcess keeps LoRA parameters in FP32 while backbone activations are BF16.
+    Upcasting `x` (`x.to(float32)`) before `self.lora_down(x)` creates and saves 200+ separate
+    full-width FP32 copies of `x` across uncheckpointed blocks (~27 GiB on Krea 2 at 1024^2).
+    Instead, cast the small rank-R weights (`[R, D]`) to `x.dtype` for BF16 tensor-core GEMMs,
+    save `x` directly in `x.dtype` (sharing storage across sibling Q/K/V/Gate and Gate/Up LoRAs),
+    and accumulate master parameter gradients back into `w_down.dtype` / `w_up.dtype` (FP32).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_down: torch.Tensor,
+        w_up: torch.Tensor,
+        total_scale: float,
+    ) -> torch.Tensor:
+        dt = x.dtype
+        lx = torch.nn.functional.linear(x, w_down.to(dtype=dt))
+        out = torch.nn.functional.linear(lx, w_up.to(dtype=dt))
+        if total_scale != 1.0:
+            out = out * total_scale
+        ctx.save_for_backward(x, lx, w_down, w_up)
+        ctx.total_scale = total_scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, lx, w_down, w_up = ctx.saved_tensors
+        total_scale = ctx.total_scale
+        dt = x.dtype
+        d_in = x.shape[-1]
+        r = w_down.shape[0]
+        d_out = w_up.shape[0]
+
+        go = grad_out.to(dtype=dt).reshape(-1, d_out)
+        if total_scale != 1.0:
+            go = go * total_scale
+        x_2d = x.reshape(-1, d_in)
+        lx_2d = lx.reshape(-1, r)
+
+        dw_up = (
+            torch.mm(go.transpose(0, 1), lx_2d).to(dtype=w_up.dtype)
+            if ctx.needs_input_grad[2]
+            else None
+        )
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            glx = torch.mm(go, w_up.to(dtype=dt))
+            dw_down = (
+                torch.mm(glx.transpose(0, 1), x_2d).to(dtype=w_down.dtype)
+                if ctx.needs_input_grad[1]
+                else None
+            )
+            dx = (
+                torch.mm(glx, w_down.to(dtype=dt)).reshape(x.shape)
+                if ctx.needs_input_grad[0]
+                else None
+            )
+        else:
+            dw_down = None
+            dx = None
+        return dx, dw_down, dw_up, None
+
+
 class ToolkitModuleMixin:
     def __init__(
             self: Module,
@@ -306,6 +372,52 @@ class ToolkitModuleMixin:
 
         if isinstance(x, QTensor):
             x = x.dequantize()
+
+        multiplier = network.torch_multiplier
+        if (
+            self.__class__.__name__ == "LoRAModule"
+            and x.device.type == "mps"
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and self.lora_down.weight.dtype == torch.float32
+            and isinstance(self.lora_down, nn.Linear)
+            and isinstance(self.lora_up, nn.Linear)
+            and self.lora_down.bias is None
+            and self.lora_up.bias is None
+            and not (hasattr(self, "lora_mid") and self.lora_mid is not None)
+            and (self.module_dropout is None or not self.training)
+            and (
+                self.dropout is None
+                or isinstance(self.dropout, nn.Identity)
+                or not self.training
+            )
+            and (
+                self.rank_dropout is None
+                or self.rank_dropout <= 0
+                or not self.training
+            )
+            and not hasattr(self, "scalar")
+            and isinstance(network._multiplier, (int, float))
+            and multiplier.numel() == 1
+        ):
+            total_scale = float(self.scale) * float(network._multiplier)
+            w_down = self.lora_down.weight
+            w_up = self.lora_up.weight
+            if not torch.is_grad_enabled() or not (
+                x.requires_grad or w_down.requires_grad or w_up.requires_grad
+            ):
+                dt = x.dtype
+                lx = torch.nn.functional.linear(x, w_down.to(dtype=dt))
+                scaled_lora_output = torch.nn.functional.linear(lx, w_up.to(dtype=dt))
+                if total_scale != 1.0:
+                    scaled_lora_output = scaled_lora_output * total_scale
+            else:
+                scaled_lora_output = _MPSFastLinearLoRAFn.apply(
+                    x, w_down, w_up, total_scale
+                )
+            if scaled_lora_output.dtype != org_forwarded.dtype:
+                scaled_lora_output = scaled_lora_output.to(org_forwarded.dtype)
+            return org_forwarded + scaled_lora_output
+
         # always cast to float32
         lora_input = x.to(self.lora_down.weight.dtype)
         lora_output = self._call_forward(lora_input)
