@@ -432,6 +432,308 @@ kernel void flash_gqa_bwd_dkv(
 }
 
 // -----------------------------------------------------------------------------
+// 3b. High-Occupancy Register-Fit Split Backward Pass A1 (dV) & A2 (dK) for L % 32 == 0:
+//     Splitting acc_dv and acc_dk halves per-thread accumulator registers (128 -> 64),
+//     allowing K_tile to reside permanently in cooperative registers (k_reg) across all
+//     4 sibling Q heads while doubling BQ from 16 -> 32 (cutting inner-loop iterations
+//     and barriers in half, 0.0 bit-exact parity).
+//     Grid: (128 * ceil(L_pad / 64), HK, B), Threadgroup: (128, 1, 1)
+// -----------------------------------------------------------------------------
+kernel void flash_gqa_bwd_dv_bq32(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* do_buf [[buffer(2)]],
+    device const float* lse [[buffer(3)]],
+    device const uchar* valid_mask [[buffer(4)]],
+    device bfloat* dv_out [[buffer(5)]],
+    constant int& length [[buffer(6)]],
+    constant int& hk_count [[buffer(7)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_simdgroup]]
+) {
+    constexpr int BQ32 = 32;
+    const int hq_count = hk_count * 4;
+    const int q_stride = hq_count * D;
+    const int kv_stride = hk_count * D;
+
+    const int j0 = (int(gid.x) * SG + int(sg)) * BK;
+    const int hk = int(gid.y);
+    const int b = int(gid.z);
+    const bool in_bounds = (j0 < length);
+
+    const size_t batch_base = size_t(b) * size_t(length);
+    const int safe_j0 = in_bounds ? j0 : 0;
+    const size_t kv_offset = (batch_base + size_t(safe_j0)) * size_t(kv_stride) + size_t(hk * D);
+
+#if HAS_MASK
+    const bool my_k_ok = in_bounds && (tid < uint(BK)) && (valid_mask[batch_base + size_t(safe_j0) + tid] != 0);
+    const uint k_bits = uint(simd_vote::vote_t(simd_ballot(my_k_ok)));
+    const bool active_kv = in_bounds && (k_bits != 0u);
+    if (in_bounds && !active_kv) {
+        for (int idx = int(tid); idx < BK * D; idx += 32) {
+            int r = idx / D;
+            int d = idx % D;
+            dv_out[kv_offset + size_t(r) * size_t(kv_stride) + size_t(d)] = bfloat(0.0f);
+        }
+    }
+    const uint any_sg_active = simd_sum(active_kv ? 1u : 0u);
+    threadgroup uint tg_active[SG];
+    if (tid == 0) tg_active[sg] = any_sg_active;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg_active[0] | tg_active[1] | tg_active[2] | tg_active[3]) == 0u) return;
+#else
+    const bool active_kv = in_bounds;
+#endif
+
+    auto K_tile = tensor(const_cast<device bfloat*>(k + kv_offset),
+                         dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+
+    constexpr auto kq_desc = matmul2d_descriptor(BK, BQ32, D, false, true, false);
+    constexpr auto dkv_desc = matmul2d_descriptor(
+        BK, D, BQ32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<kq_desc, execution_simdgroup> kq_op;
+    matmul2d<dkv_desc, execution_simdgroup> dkv_op;
+
+    using QTensorT = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    auto scores_t = kq_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, float>();
+    auto probs_t = kq_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, bfloat>();
+    auto acc_dv = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc_dv.get_capacity(); ++i) acc_dv[i] = 0.0f;
+
+    auto k_reg = kq_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    if (active_kv) k_reg.load(K_tile.slice<D, BK>(0, 0));
+
+    threadgroup float lse_tg[BQ32];
+#if HAS_MASK
+    threadgroup uint q_bits_tg;
+#endif
+
+    for (int sub = 0; sub < 4; ++sub) {
+        const int hq = hk * 4 + sub;
+        const size_t q_base = batch_base * size_t(q_stride) + size_t(hq * D);
+        const size_t stat_base = size_t(b * hq_count + hq) * size_t(length);
+        auto Q_all = tensor(const_cast<device bfloat*>(q + q_base),
+                            dextents<int, 2>{D, length}, array<int, 2>{1, q_stride});
+        auto dO_all = tensor(const_cast<device bfloat*>(do_buf + q_base),
+                             dextents<int, 2>{D, length}, array<int, 2>{1, q_stride});
+
+        #pragma clang loop unroll(disable)
+        for (int i0 = 0; i0 < length; i0 += BQ32) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+#if HAS_MASK
+                const bool my_q_ok = (valid_mask[batch_base + size_t(i0) + tid] != 0);
+                const uint qb = uint(simd_vote::vote_t(simd_ballot(my_q_ok)));
+                if (tid == 0) q_bits_tg = qb;
+#endif
+                lse_tg[tid] = lse[stat_base + size_t(i0) + tid];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if HAS_MASK
+            const uint q_bits = q_bits_tg;
+            if (q_bits == 0u) continue;
+#endif
+            if (active_kv) {
+                auto qt = Q_all.slice<D, BQ32>(0, i0);
+                auto dot = dO_all.slice<D, BQ32>(0, i0);
+                kq_op.run(k_reg, qt, scores_t);
+
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < scores_t.get_capacity(); ++c) {
+                    auto coord = scores_t.get_multidimensional_index(c); // [0]=q_col, [1]=k_row
+                    int q_c = int(coord[0]);
+#if HAS_MASK
+                    int k_r = int(coord[1]);
+                    bool v_ok = (((q_bits >> uint(q_c)) & (k_bits >> uint(k_r))) & 1u) != 0u;
+                    float lse_q = lse_tg[q_c];
+                    float p = (v_ok && lse_q > -INFINITY) ? exp2(scores_t[c] * LOG2_SCALE - lse_q) : 0.0f;
+#else
+                    float lse_q = lse_tg[q_c];
+                    float p = (lse_q > -INFINITY) ? exp2(scores_t[c] * LOG2_SCALE - lse_q) : 0.0f;
+#endif
+                    probs_t[c] = bfloat(p);
+                }
+
+                auto p_in = dkv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(probs_t);
+                dkv_op.run(p_in, dot, acc_dv);
+            }
+        }
+    }
+
+    if (active_kv) {
+        auto dv_bf = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, bfloat>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < acc_dv.get_capacity(); ++i) {
+#if HAS_MASK
+            int k_r = int(acc_dv.get_multidimensional_index(i)[1]);
+            bool k_ok = ((k_bits >> uint(k_r)) & 1u) != 0u;
+            dv_bf[i] = k_ok ? bfloat(acc_dv[i]) : bfloat(0.0f);
+#else
+            dv_bf[i] = bfloat(acc_dv[i]);
+#endif
+        }
+        auto dV_dst = tensor(dv_out + kv_offset, dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+        dv_bf.store(dV_dst);
+    }
+}
+
+kernel void flash_gqa_bwd_dk_bq32(
+    device const bfloat* q [[buffer(0)]],
+    device const bfloat* k [[buffer(1)]],
+    device const bfloat* v [[buffer(2)]],
+    device const bfloat* do_buf [[buffer(3)]],
+    device const float* lse [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    device const uchar* valid_mask [[buffer(6)]],
+    device bfloat* dk_out [[buffer(7)]],
+    constant int& length [[buffer(8)]],
+    constant int& hk_count [[buffer(9)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_simdgroup]]
+) {
+    constexpr int BQ32 = 32;
+    const int hq_count = hk_count * 4;
+    const int q_stride = hq_count * D;
+    const int kv_stride = hk_count * D;
+
+    const int j0 = (int(gid.x) * SG + int(sg)) * BK;
+    const int hk = int(gid.y);
+    const int b = int(gid.z);
+    const bool in_bounds = (j0 < length);
+
+    const size_t batch_base = size_t(b) * size_t(length);
+    const int safe_j0 = in_bounds ? j0 : 0;
+    const size_t kv_offset = (batch_base + size_t(safe_j0)) * size_t(kv_stride) + size_t(hk * D);
+
+#if HAS_MASK
+    const bool my_k_ok = in_bounds && (tid < uint(BK)) && (valid_mask[batch_base + size_t(safe_j0) + tid] != 0);
+    const uint k_bits = uint(simd_vote::vote_t(simd_ballot(my_k_ok)));
+    const bool active_kv = in_bounds && (k_bits != 0u);
+    if (in_bounds && !active_kv) {
+        for (int idx = int(tid); idx < BK * D; idx += 32) {
+            int r = idx / D;
+            int d = idx % D;
+            dk_out[kv_offset + size_t(r) * size_t(kv_stride) + size_t(d)] = bfloat(0.0f);
+        }
+    }
+    const uint any_sg_active = simd_sum(active_kv ? 1u : 0u);
+    threadgroup uint tg_active[SG];
+    if (tid == 0) tg_active[sg] = any_sg_active;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg_active[0] | tg_active[1] | tg_active[2] | tg_active[3]) == 0u) return;
+#else
+    const bool active_kv = in_bounds;
+#endif
+
+    auto K_tile = tensor(const_cast<device bfloat*>(k + kv_offset),
+                         dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+    auto V_tile = tensor(const_cast<device bfloat*>(v + kv_offset),
+                         dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+
+    constexpr auto kq_desc = matmul2d_descriptor(BK, BQ32, D, false, true, false);
+    constexpr auto dkv_desc = matmul2d_descriptor(
+        BK, D, BQ32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<kq_desc, execution_simdgroup> kq_op;
+    matmul2d<dkv_desc, execution_simdgroup> dkv_op;
+
+    using QTensorT = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    auto scores_t = kq_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, float>();
+    auto dp_t = kq_op.template get_destination_cooperative_tensor<decltype(V_tile), QTensorT, float>();
+    auto ds_t = kq_op.template get_destination_cooperative_tensor<decltype(V_tile), QTensorT, bfloat>();
+    auto acc_dk = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, float>();
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc_dk.get_capacity(); ++i) acc_dk[i] = 0.0f;
+
+    auto k_reg = kq_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    if (active_kv) k_reg.load(K_tile.slice<D, BK>(0, 0));
+    auto vt = V_tile.slice<D, BK>(0, 0);
+
+    threadgroup float q_stats[2][BQ32];
+#if HAS_MASK
+    threadgroup uint q_bits_tg;
+#endif
+
+    for (int sub = 0; sub < 4; ++sub) {
+        const int hq = hk * 4 + sub;
+        const size_t q_base = batch_base * size_t(q_stride) + size_t(hq * D);
+        const size_t stat_base = size_t(b * hq_count + hq) * size_t(length);
+        auto Q_all = tensor(const_cast<device bfloat*>(q + q_base),
+                            dextents<int, 2>{D, length}, array<int, 2>{1, q_stride});
+        auto dO_all = tensor(const_cast<device bfloat*>(do_buf + q_base),
+                             dextents<int, 2>{D, length}, array<int, 2>{1, q_stride});
+
+        #pragma clang loop unroll(disable)
+        for (int i0 = 0; i0 < length; i0 += BQ32) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+#if HAS_MASK
+                const bool my_q_ok = (valid_mask[batch_base + size_t(i0) + tid] != 0);
+                const uint qb = uint(simd_vote::vote_t(simd_ballot(my_q_ok)));
+                if (tid == 0) q_bits_tg = qb;
+#endif
+                q_stats[0][tid] = lse[stat_base + size_t(i0) + tid];
+            }
+            if (sg == 1) {
+                q_stats[1][tid] = delta[stat_base + size_t(i0) + tid];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if HAS_MASK
+            const uint q_bits = q_bits_tg;
+            if (q_bits == 0u) continue;
+#endif
+            if (active_kv) {
+                auto qt = Q_all.slice<D, BQ32>(0, i0);
+                auto dot = dO_all.slice<D, BQ32>(0, i0);
+                kq_op.run(k_reg, qt, scores_t);
+                kq_op.run(vt, dot, dp_t);
+
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < scores_t.get_capacity(); ++c) {
+                    auto coord = scores_t.get_multidimensional_index(c); // [0]=q_col, [1]=k_row
+                    int q_c = int(coord[0]);
+#if HAS_MASK
+                    int k_r = int(coord[1]);
+                    bool v_ok = (((q_bits >> uint(q_c)) & (k_bits >> uint(k_r))) & 1u) != 0u;
+                    float lse_q = q_stats[0][q_c];
+                    float p = (v_ok && lse_q > -INFINITY) ? exp2(scores_t[c] * LOG2_SCALE - lse_q) : 0.0f;
+#else
+                    float lse_q = q_stats[0][q_c];
+                    float p = (lse_q > -INFINITY) ? exp2(scores_t[c] * LOG2_SCALE - lse_q) : 0.0f;
+#endif
+                    ds_t[c] = bfloat(p * (dp_t[c] - q_stats[1][q_c]) * INV_SQRT_D);
+                }
+
+                auto ds_in = dkv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(ds_t);
+                dkv_op.run(ds_in, qt, acc_dk);
+            }
+        }
+    }
+
+    if (active_kv) {
+        auto dk_bf = dkv_op.template get_destination_cooperative_tensor<decltype(K_tile), QTensorT, bfloat>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < acc_dk.get_capacity(); ++i) {
+#if HAS_MASK
+            int k_r = int(acc_dk.get_multidimensional_index(i)[1]);
+            bool k_ok = ((k_bits >> uint(k_r)) & 1u) != 0u;
+            dk_bf[i] = k_ok ? bfloat(acc_dk[i]) : bfloat(0.0f);
+#else
+            dk_bf[i] = bfloat(acc_dk[i]);
+#endif
+        }
+        auto dK_dst = tensor(dk_out + kv_offset, dextents<int, 2>{D, BK}, array<int, 2>{1, kv_stride});
+        dk_bf.store(dK_dst);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // 4. Backward Pass B (Q-stationary, Q cached in registers, dO streamed from L1):
 //    Grid: (128 * (L_pad / 16), HK, B), Threadgroup: (128, 1, 1)
 // -----------------------------------------------------------------------------
@@ -683,6 +985,32 @@ kernel void swiglu_gu_bwd_bf16(
     const float u = float(gu[gu_base + size_t(mlp_dim) + d]);
     const float sig = 1.0f / (1.0f + exp(-g));
     const float silu_bf = float(bfloat(g * sig));
+    dgu[gu_base + size_t(mlp_dim) + d] = bfloat(dy * silu_bf);
+    const float dy_u = float(bfloat(dy * u));
+    dgu[gu_base + d] = bfloat(dy_u * sig * (1.0f + g * (1.0f - sig)));
+}
+
+// Emits transient down_in = silu(g) * u in the same pass as dgu so mlp.down never
+// saves 130 MiB/block of activations across forward -> backward.
+kernel void swiglu_gu_bwd_act_bf16(
+    device const bfloat* dout [[buffer(0)]],
+    device const bfloat* gu [[buffer(1)]],
+    device bfloat* dgu [[buffer(2)]],
+    device bfloat* act_out [[buffer(3)]],
+    constant uint& total_elems [[buffer(4)]],
+    constant uint& mlp_dim [[buffer(5)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= total_elems) return;
+    const size_t tok = size_t(idx / mlp_dim);
+    const size_t d = size_t(idx % mlp_dim);
+    const size_t gu_base = tok * size_t(2 * mlp_dim);
+    const float dy = float(dout[idx]);
+    const float g = float(gu[gu_base + d]);
+    const float u = float(gu[gu_base + size_t(mlp_dim) + d]);
+    const float sig = 1.0f / (1.0f + exp(-g));
+    const float silu_bf = float(bfloat(g * sig));
+    act_out[idx] = bfloat(silu_bf * u);
     dgu[gu_base + size_t(mlp_dim) + d] = bfloat(dy * silu_bf);
     const float dy_u = float(bfloat(dy * u));
     dgu[gu_base + d] = bfloat(dy_u * sig * (1.0f + g * (1.0f - sig)));
@@ -1148,6 +1476,36 @@ kernel void attn_gate_from_qkvg_bwd(
     const float g = float(qkvg[g_idx]);
     const float sig = 1.0f / (1.0f + exp(-g));
     const float sig_bf = float(bfloat(sig));
+    d_attn_out[idx] = bfloat(dy * sig_bf);
+    const float dy_a = float(bfloat(dy * a));
+    d_qkvg[g_idx] = bfloat(dy_a * sig * (1.0f - sig));
+}
+
+// Emits transient wo_in = attn_out * sigmoid(gate) in the same pass as d_attn_out & d_gate
+// so attn.wo never saves 48.75 MiB/block of activations across forward -> backward.
+kernel void attn_gate_from_qkvg_bwd_act(
+    device const bfloat* d_wo_in [[buffer(0)]],
+    device const bfloat* attn_out [[buffer(1)]],
+    device const bfloat* qkvg [[buffer(2)]],
+    device bfloat* d_attn_out [[buffer(3)]],
+    device bfloat* d_qkvg [[buffer(4)]],
+    device bfloat* wo_in_out [[buffer(5)]],
+    constant uint& total_elems [[buffer(6)]],
+    constant uint& q_dim [[buffer(7)]],
+    constant uint& qkvg_stride [[buffer(8)]],
+    constant uint& gate_offset [[buffer(9)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= total_elems) return;
+    const size_t tok = size_t(idx / q_dim);
+    const size_t d = size_t(idx % q_dim);
+    const size_t g_idx = tok * size_t(qkvg_stride) + size_t(gate_offset) + d;
+    const float dy = float(d_wo_in[idx]);
+    const float a = float(attn_out[idx]);
+    const float g = float(qkvg[g_idx]);
+    const float sig = 1.0f / (1.0f + exp(-g));
+    const float sig_bf = float(bfloat(sig));
+    wo_in_out[idx] = bfloat(a * sig_bf);
     d_attn_out[idx] = bfloat(dy * sig_bf);
     const float dy_a = float(bfloat(dy * a));
     d_qkvg[g_idx] = bfloat(dy_a * sig * (1.0f - sig));

@@ -32,13 +32,17 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
 from .metal_gqa import (
+    _CKPT_MODE_RANK,
     flash_gqa_blhd,
     fused_packed_qkvg_attn_bf16,
+    fused_packed_qkvg_attn_wo_bf16,
     fused_packed_swiglu_gu_bf16,
+    fused_packed_swiglu_gu_down_bf16,
     fused_rmsnorm_bf16,
     fused_rmsnorm_mod_bf16,
     fused_rope_blhd,
     fused_swiglu_bf16,
+    is_mps_block_checkpointed,
     maybe_trim_mps_cache,
     mpp_flash_available,
     resolve_mps_checkpoint_mode,
@@ -296,6 +300,21 @@ class SwiGLU(torch.nn.Module):
             if spec_g is not None and spec_u is not None:
                 w_packed = self._get_packed_gu_weight()
                 if w_packed is not None:
+                    if (
+                        self.down.bias is None
+                        and not self.down.weight.requires_grad
+                        and self.down.weight.dtype == torch.bfloat16
+                    ):
+                        spec_d = extract_mps_fast_lora_spec(self.down, x)
+                        if spec_d is not None:
+                            return fused_packed_swiglu_gu_down_bf16(
+                                x,
+                                w_packed,
+                                self.down.weight,
+                                spec_g,
+                                spec_u,
+                                spec_d,
+                            )
                     return self.down(
                         fused_packed_swiglu_gu_bf16(x, w_packed, spec_g, spec_u)
                     )
@@ -399,6 +418,30 @@ class Attention(torch.nn.Module):
             ):
                 w_qkvg = self._get_packed_qkvg_weight()
                 if w_qkvg is not None:
+                    if (
+                        self.wo.bias is None
+                        and not self.wo.weight.requires_grad
+                        and self.wo.weight.dtype == torch.bfloat16
+                    ):
+                        spec_wo = extract_mps_fast_lora_spec(self.wo, qkv)
+                        if spec_wo is not None:
+                            return fused_packed_qkvg_attn_wo_bf16(
+                                qkv,
+                                w_qkvg,
+                                self.wo.weight,
+                                self.qknorm.qnorm._get_scale_f32(),
+                                self.qknorm.knorm._get_scale_f32(),
+                                freqs,
+                                valid_mask_1d,
+                                self.heads,
+                                self.kvheads,
+                                self.qknorm.qnorm.eps,
+                                spec_q,
+                                spec_k,
+                                spec_v,
+                                spec_g,
+                                spec_wo,
+                            )
                     wo_in = fused_packed_qkvg_attn_bf16(
                         qkv,
                         w_qkvg,
@@ -802,7 +845,10 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
 
         if use_metal_fast:
             orig_fulllen = combined.shape[1]
-            _pad16 = (-orig_fulllen) % 16
+            # Pad combined sequence to a 32-token multiple (`pad_text_features` already
+            # buckets MPS captions to 64 tokens, so 1024^2 lands directly on 4160 with
+            # zero F.pad copy while non-64-aligned image buckets align to BQ=32).
+            _pad16 = (-orig_fulllen) % 32
             if _pad16 > 0:
                 combined = F.pad(combined, (0, 0, 0, _pad16))
                 pos = F.pad(pos, (0, 0, 0, _pad16))
@@ -862,23 +908,22 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
                     combined.shape[0] * seq_len,
                     True,
                     len(self.blocks),
+                    prev_mode=self._last_mps_ckpt_mode,
                 )
                 if torch.is_grad_enabled()
                 else "none"
             )
             if torch.is_grad_enabled():
+                prev = self._last_mps_ckpt_mode
                 if (
-                    self._last_mps_ckpt_mode in ("none", "stride_2")
-                    and ckpt_mode == "full"
-                ) or (
-                    self._last_mps_ckpt_mode == "none" and ckpt_mode == "stride_2"
+                    prev is not None
+                    and _CKPT_MODE_RANK.get(ckpt_mode, 0)
+                    < _CKPT_MODE_RANK.get(prev, 0)
                 ):
-                    maybe_trim_mps_cache(slack_bytes=1024 ** 3)
+                    maybe_trim_mps_cache(slack_bytes=4 * (1024 ** 3))
                 self._last_mps_ckpt_mode = ckpt_mode
             for idx, block in enumerate(self.blocks):
-                use_ckpt = ckpt_mode == "full" or (
-                    ckpt_mode == "stride_2" and idx % 2 == 0
-                )
+                use_ckpt = is_mps_block_checkpointed(ckpt_mode, idx)
                 if use_ckpt:
                     combined = checkpoint(
                         block,

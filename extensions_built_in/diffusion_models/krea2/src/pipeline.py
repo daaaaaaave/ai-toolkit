@@ -47,6 +47,11 @@ def pad_text_features(
     """
     lengths = [f.shape[0] for f in features_list]
     max_len = max(lengths)
+    if device.type == "mps":
+        # Quantize caption sequence length to 64-token buckets on MPS so TextFusion,
+        # txtmlp, and SingleStreamDiT reuse compiled MPSGraph shapes and cached Metal
+        # buffers across variable-length dataset captions without recompilation churn.
+        max_len = max(64, ((max_len + 63) // 64) * 64)
     dim = features_list[0].shape[-1]
     batch_size = len(features_list)
 
