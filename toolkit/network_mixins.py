@@ -342,9 +342,12 @@ def extract_mps_fast_lora_chain_specs(linear_mod: nn.Module, x: torch.Tensor):
 
     active_specs = []
     cur_fn = linear_mod.forward
+    i8_fallback = getattr(linear_mod, "_mps_i8_fallback", None)
     for _ in range(8):
         if cur_fn is None:
             return None
+        if i8_fallback is not None and cur_fn is i8_fallback:
+            return active_specs
         owner = getattr(cur_fn, "__self__", None)
         if owner is linear_mod:
             if getattr(cur_fn, "__func__", None) is not nn.Linear.forward:

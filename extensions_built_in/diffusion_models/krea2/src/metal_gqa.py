@@ -2573,6 +2573,55 @@ def mps_i8_mm_nn(
     return out
 
 
+class _MPSPackedI8LinearFn(torch.autograd.Function):
+    """Per-layer autograd fallback for packed INT8 base projections when fused block super-kernels decline."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        sw: torch.Tensor,
+        quant_mode: str,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(wq, sw)
+        ctx.quant_mode = quant_mode
+        ctx.x_shape = x.shape
+        x_2d = x.contiguous().reshape(-1, x.shape[-1])
+        y_2d = mps_i8_mm_nt(x_2d, wq, sw, mode=quant_mode)
+        return y_2d.reshape(*x.shape[:-1], wq.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        wq, sw = ctx.saved_tensors
+        go_2d = grad_out.contiguous().reshape(-1, wq.shape[0])
+        dx_2d = mps_i8_mm_nn(go_2d, wq, sw, mode=ctx.quant_mode)
+        return dx_2d.reshape(ctx.x_shape), None, None, None
+
+
+def mps_packed_i8_linear(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    sw: torch.Tensor,
+    mode: str = "w8a16",
+) -> torch.Tensor:
+    qmode = mode if mode in ("w8a8", "w8a16") else "w8a16"
+    if (
+        x.device.type == "mps"
+        and x.dtype == torch.bfloat16
+        and wq.device.type == "mps"
+        and mpp_flash_available()
+    ):
+        return _MPSPackedI8LinearFn.apply(x, wq, sw, qmode)
+    w_deq = (
+        wq.to(device=x.device, dtype=torch.float32)
+        * sw.to(device=x.device, dtype=torch.float32).unsqueeze(1)
+    ).to(dtype=x.dtype)
+    return torch.nn.functional.linear(x, w_deq, None)
+
+
 class _PackedGateUpSwiGLUDownI8Fn(torch.autograd.Function):
     """M5 MPP INT8 (`w8a8` 136+ TOPS or `w8a16` 94 TFLOPS) packed `[gate|up]` + SwiGLU + `down` + BF16/FP32 LoRA."""
 

@@ -2005,9 +2005,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # but we keep can_merge_in False here so sampling never merges in/out.
                 # models loaded from pre-quantized checkpoints (e.g. comfy convrot/nvfp4
                 # imports) never set model_config.quantize, so detect their layers too
-                model_is_prequantized = any(
-                    getattr(m, 'is_ostris_quantized', False) or getattr(m, '_mps_base_quant_mode', None) is not None
-                    for m in unet.modules()
+                has_mps_base_quant = (
+                    any(getattr(m, '_mps_base_quant_mode', None) is not None for m in unet.modules())
+                    if unet is not None
+                    else False
+                )
+                if has_mps_base_quant and self.train_config.merge_network_on_save:
+                    raise ValueError(
+                        "merge_network_on_save is not supported with M5 MPP INT8 packed base weights "
+                        "(mps_base_quant); save separate LoRA weights or train in BF16."
+                    )
+                model_is_prequantized = (
+                    has_mps_base_quant
+                    or any(getattr(m, 'is_ostris_quantized', False) for m in unet.modules())
                 ) if unet is not None else False
                 if self.model_config.quantize or self.model_config.layer_offloading or model_is_prequantized:
                     # todo find a way around this
@@ -2147,6 +2157,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
             params = self.load_additional_training_modules(params)
 
         else:  # no network, embedding or adapter
+            if unet is not None and any(
+                getattr(m, '_mps_base_quant_mode', None) is not None for m in unet.modules()
+            ):
+                raise ValueError(
+                    "Full-model fine-tuning without a LoRA/adapter network is not supported with "
+                    "frozen M5 MPP INT8 packed base weights (mps_base_quant)."
+                )
             # set the device state preset before getting params
             self.sd.set_device_state(self.get_params_device_state_preset)
 

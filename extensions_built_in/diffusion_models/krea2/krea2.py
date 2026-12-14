@@ -384,33 +384,65 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
 
         # quantize + offload + placement, all driven by model_config
         tr_load_kwargs = self.component_load_kwargs("transformer")
-        mps_q = self.model_config.model_kwargs.get("mps_base_quant", None) or os.getenv(
-            "AITK_MPS_BASE_QUANT", None
+        explicit_mps_q = "mps_base_quant" in self.model_config.model_kwargs
+        raw_mps_q = (
+            self.model_config.model_kwargs["mps_base_quant"]
+            if explicit_mps_q
+            else os.getenv("AITK_MPS_BASE_QUANT", None)
         )
-        if (
-            self.device_torch.type == "mps"
-            and dtype == torch.bfloat16
-            and tr_load_kwargs.get("offload", 0.0) == 0.0
-        ):
-            from .src.metal_gqa import mpp_flash_available
+        explicitly_disabled = False
+        if isinstance(raw_mps_q, bool):
+            if not raw_mps_q:
+                explicitly_disabled = True
+                mps_q = None
+            else:
+                mps_q = "w8a16"
+        elif isinstance(raw_mps_q, str):
+            norm_q = raw_mps_q.strip().lower()
+            if norm_q in ("", "none", "bf16", "off", "false", "0"):
+                explicitly_disabled = explicit_mps_q or bool(norm_q)
+                mps_q = None
+            else:
+                mps_q = norm_q
+        else:
+            mps_q = None
 
-            if mpp_flash_available():
-                if mps_q is None and tr_load_kwargs.get("qtype") in (
-                    "int8",
-                    "qint8",
-                    "w8a16",
-                    "w8a8",
-                ):
-                    mps_q = (
-                        "w8a8"
-                        if tr_load_kwargs.get("qtype") == "w8a8"
-                        else "w8a16"
-                    )
-                if mps_q is not None:
-                    tr_load_kwargs = dict(tr_load_kwargs)
-                    tr_load_kwargs["qtype"] = None
+        if (
+            mps_q is None
+            and not explicitly_disabled
+            and self.device_torch.type == "mps"
+            and tr_load_kwargs.get("qtype") in ("int8", "qint8", "w8a16", "w8a8")
+        ):
+            mps_q = "w8a8" if tr_load_kwargs.get("qtype") == "w8a8" else "w8a16"
+
+        mps_q_enabled = False
+        if mps_q is not None:
+            skip_reason = None
+            if self.device_torch.type != "mps":
+                skip_reason = f"device is {self.device_torch.type}, not mps"
+            elif dtype != torch.bfloat16:
+                skip_reason = f"transformer dtype is {dtype}, requires torch.bfloat16"
+            elif tr_load_kwargs.get("offload", 0.0) != 0.0 or getattr(
+                self.model_config, "layer_offloading", False
+            ):
+                skip_reason = "layer offloading is enabled"
+            else:
+                from .src.metal_gqa import mpp_flash_available
+
+                if not mpp_flash_available():
+                    skip_reason = "M5 MetalPerformancePrimitives (Apple10+) unavailable"
+
+            if skip_reason is not None:
+                self.print_and_status_update(
+                    f"Skipping M5 MPP {str(mps_q).upper()} packed base weights ({skip_reason}); keeping BF16 base"
+                )
+            else:
+                tr_load_kwargs = dict(tr_load_kwargs)
+                tr_load_kwargs["qtype"] = None
+                mps_q_enabled = True
+
         transformer.aitk_post_load(**tr_load_kwargs)
-        if mps_q is not None and self.device_torch.type == "mps":
+        if mps_q_enabled:
             transformer.enable_mps_base_quant(mps_q)
             if transformer._mps_base_quant_mode is not None:
                 self.print_and_status_update(
@@ -745,6 +777,11 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
         if not output_path.endswith(".safetensors"):
             output_path = output_path + ".safetensors"
         transformer: SingleStreamDiT = unwrap_model(self.model)
+        if any(getattr(m, "_mps_packed_i8", False) for m in transformer.modules()):
+            raise RuntimeError(
+                "Full-model checkpoint export is not supported after M5 MPP INT8 base packing "
+                "(mps_base_quant); train in BF16 for full-model saves or export LoRA weights."
+            )
         state_dict = transformer.state_dict()
         save_dict = {}
         for k, v in state_dict.items():

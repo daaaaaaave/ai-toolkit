@@ -51,6 +51,7 @@ from .metal_gqa import (
     is_mps_block_checkpointed,
     maybe_trim_mps_cache,
     mpp_flash_available,
+    mps_packed_i8_linear,
     mps_quantize_rowwise_i8,
     resolve_mps_checkpoint_mode,
 )
@@ -254,6 +255,48 @@ class RMSNorm(torch.nn.Module):
         return t.to(dtype)
 
 
+def _bind_packed_i8_linear_fallback(
+    linear_mod: torch.nn.Linear,
+    holder: torch.nn.Module,
+    packed_attr: str,
+    row_start: int,
+    row_end: int,
+) -> None:
+    """Attach an autograd-capable INT8 linear fallback to `linear_mod` once its BF16 weight is freed.
+
+    Handles mixed eval->train transitions where a `no_grad` preview packs the block weights to INT8
+    and a subsequent training pass declines block super-fusion (e.g. active LoRA dropout, per-sample
+    slider multipliers, 2D reference masks, mode toggling, or CPU/FP32 evaluation).
+    """
+
+    def _packed_linear_forward(x: Tensor) -> Tensor:
+        pair = getattr(holder, packed_attr, None)
+        if pair is None:
+            return torch.nn.Linear.forward(linear_mod, x)
+        wq_full, sw_full = pair
+        wq = wq_full[row_start:row_end]
+        sw = sw_full[row_start:row_end]
+        qmode = getattr(holder, "_mps_base_quant_mode", None) or "w8a16"
+        return mps_packed_i8_linear(x, wq, sw, mode=qmode)
+
+    linear_mod._mps_i8_fallback = _packed_linear_forward
+    cur_fn = linear_mod.forward
+    if getattr(cur_fn, "__self__", None) is linear_mod:
+        linear_mod.forward = _packed_linear_forward
+        return
+    for _ in range(8):
+        owner = getattr(cur_fn, "__self__", None)
+        if owner is None or not hasattr(owner, "org_forward"):
+            break
+        nxt = owner.org_forward
+        if getattr(nxt, "__self__", None) is linear_mod or nxt is getattr(
+            linear_mod, "_mps_i8_fallback", None
+        ):
+            owner.org_forward = _packed_linear_forward
+            return
+        cur_fn = nxt
+
+
 class SwiGLU(torch.nn.Module):
     def __init__(
         self, features: int, multiplier: int, bias: bool = False, multiple: int = 128
@@ -285,6 +328,9 @@ class SwiGLU(torch.nn.Module):
         ):
             return False
         gu_cat = torch.cat((self.gate.weight.detach(), self.up.weight.detach()), dim=0).contiguous()
+        m_gate = self.gate.weight.shape[0]
+        m_up = self.up.weight.shape[0]
+        m_down = self.down.weight.shape[0]
         self._packed_gu_i8 = mps_quantize_rowwise_i8(gu_cat)
         del gu_cat
         self._packed_down_i8 = mps_quantize_rowwise_i8(self.down.weight.detach())
@@ -293,6 +339,9 @@ class SwiGLU(torch.nn.Module):
             for m in mods:
                 m.weight.data = empty_bf
                 m._mps_packed_i8 = True
+        _bind_packed_i8_linear_fallback(self.gate, self, "_packed_gu_i8", 0, m_gate)
+        _bind_packed_i8_linear_fallback(self.up, self, "_packed_gu_i8", m_gate, m_gate + m_up)
+        _bind_packed_i8_linear_fallback(self.down, self, "_packed_down_i8", 0, m_down)
         self._packed_gu_weight = None
         torch.mps.empty_cache()
         return True
@@ -304,6 +353,10 @@ class SwiGLU(torch.nn.Module):
             gw.device.type != "mps"
             or gw.dtype != torch.bfloat16
             or uw.dtype != torch.bfloat16
+            or gw.dim() != 2
+            or uw.dim() != 2
+            or gw.numel() == 0
+            or uw.numel() == 0
             or gw.requires_grad
             or uw.requires_grad
             or self.gate.bias is not None
@@ -416,6 +469,11 @@ class Attention(torch.nn.Module):
             for m in mods
         ):
             return False
+        q_d = self.wq.weight.shape[0]
+        k_d = self.wk.weight.shape[0]
+        v_d = self.wv.weight.shape[0]
+        g_d = self.gate.weight.shape[0]
+        o_d = self.wo.weight.shape[0]
         qkvg_cat = torch.cat(
             [m.weight.detach() for m in (self.wq, self.wk, self.wv, self.gate)], dim=0
         ).contiguous()
@@ -427,6 +485,13 @@ class Attention(torch.nn.Module):
             for m in mods:
                 m.weight.data = empty_bf
                 m._mps_packed_i8 = True
+        _bind_packed_i8_linear_fallback(self.wq, self, "_packed_qkvg_i8", 0, q_d)
+        _bind_packed_i8_linear_fallback(self.wk, self, "_packed_qkvg_i8", q_d, q_d + k_d)
+        _bind_packed_i8_linear_fallback(self.wv, self, "_packed_qkvg_i8", q_d + k_d, q_d + k_d + v_d)
+        _bind_packed_i8_linear_fallback(
+            self.gate, self, "_packed_qkvg_i8", q_d + k_d + v_d, q_d + k_d + v_d + g_d
+        )
+        _bind_packed_i8_linear_fallback(self.wo, self, "_packed_wo_i8", 0, o_d)
         self._packed_qkvg_weight = None
         torch.mps.empty_cache()
         return True
@@ -436,6 +501,8 @@ class Attention(torch.nn.Module):
         if any(
             m.weight.device.type != "mps"
             or m.weight.dtype != torch.bfloat16
+            or m.weight.dim() != 2
+            or m.weight.numel() == 0
             or m.weight.requires_grad
             or m.bias is not None
             for m in mods
@@ -908,10 +975,18 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
             norm = "w8a8"
         elif norm not in (None, "w8a16", "w8a8"):
             raise ValueError(f"Unsupported mps_base_quant mode: {mode!r} (expected 'w8a16', 'w8a8', or None)")
+        if norm is None and self.count_packed_mps_i8_projections() > 0:
+            raise RuntimeError(
+                "Cannot revert mps_base_quant to BF16 after INT8 packing has already released "
+                "BF16 base weights; switch between 'w8a16' and 'w8a8' or reload the model."
+            )
         self._mps_base_quant_mode = norm
         for blk in self.blocks:
             blk.attn._mps_base_quant_mode = norm
             blk.mlp._mps_base_quant_mode = norm
+
+    def count_packed_mps_i8_projections(self) -> int:
+        return sum(1 for m in self.modules() if getattr(m, "_mps_packed_i8", False))
 
     def _apply(self, fn, recurse=True):
         probe = torch.empty((0,), device=self.first.weight.device, dtype=self.first.weight.dtype)
